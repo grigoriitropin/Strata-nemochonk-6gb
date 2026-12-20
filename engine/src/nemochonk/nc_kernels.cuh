@@ -230,15 +230,17 @@ void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
                         int pos_start, int T, int head_dim, cudaStream_t stream,
                         NcKvType kv_type = NcKvType::BF16);
 
-void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
-                           int pos_start, int T, int idx_dim, cudaStream_t stream);
+void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, void* idx_k_cache,
+                           int pos_start, int T, int idx_dim, cudaStream_t stream,
+                           NcKvType kv_type = NcKvType::BF16);
 
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
-                         const __nv_bfloat16* idx_k_cache,
+                         const void* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
-                         bool use_tc = false, bool scores_only = false);  // scores_only leaves the selection to the caller
+                         bool use_tc = false, bool scores_only = false,  // scores_only leaves the selection to the caller
+                         NcKvType kv_type = NcKvType::BF16);
 
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,

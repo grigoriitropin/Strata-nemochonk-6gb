@@ -39,6 +39,19 @@ for value in ("-1", "abc", "1x", "", "2147483648"):
            "NCX_KV_CACHE_TOKENS must be a non-negative integer",
            env={"NCX_KV_OFFLOAD": "1", "NCX_KV_CACHE_TOKENS": value})
 
+for env_name in ("NCX_IDX_TYPE", "NCX_KV_TYPE"):
+    for value in ("int8", "q8", "Q8_0", "", "bf16,q8_0"):
+        reject(["plan", "--model", "/nonexistent/pack.strata", "--ctx", "8192"], 2,
+               f"{env_name} must be bf16 or q8_0", env={env_name: value})
+reject(["plan", "--model", "/nonexistent/pack.strata", "--ctx", "8192"], 2,
+       "NCX_KV_TYPE=q8_0 requires NCX_KV_OFFLOAD=1", env={"NCX_KV_TYPE": "q8_0"})
+reject(["plan", "--model", "/nonexistent/pack.strata", "--ctx", "8192"], 2,
+       "NCX_QCHECK=1 requires NCX_IDX_TYPE=bf16 and NCX_KV_TYPE=bf16",
+       env={"NCX_QCHECK": "1", "NCX_IDX_TYPE": "q8_0"})
+reject(["plan", "--model", "/nonexistent/pack.strata", "--ctx", "8192"], 2,
+       "NCX_QCHECK=1 requires NCX_KV_OFFLOAD=0 and NCX_ELASTIC_KV=0",
+       env={"NCX_QCHECK": "1", "NCX_KV_OFFLOAD": "1"})
+
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / "unsupported.strata"
     for profile in (3, 4):

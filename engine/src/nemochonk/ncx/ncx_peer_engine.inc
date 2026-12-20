@@ -16,7 +16,7 @@ void Engine::setup_experts_peer() {
     if (vram_cap_gib > 0) budget_total = std::min<size_t>(tb, (size_t)(vram_cap_gib * 1073741824.0));
     int ndsa = 0;
     for (const auto& l : L) if (l.mixer == 2) ++ndsa;
-    const uint64_t kv_init = kv_unbacked() ? elastic_kv_initial_bytes(ndsa, max_ctx, Tmax, kv_elastic ? (uint64_t)kv_arena.granule() : 0) : 0;
+    const uint64_t kv_init = kv_unbacked() ? elastic_kv_initial_bytes(ndsa, max_ctx, Tmax, kv_elastic ? (uint64_t)kv_arena.granule() : 0, (size_t)idx_key_row_bytes(idx_type)) : 0;
     kv_elastic_baseline = kv_init;
     const size_t reserve0 = (size_t)(acfg.reserve_gib * 1073741824.0) + (96ull << 20) + (size_t)kv_init;
     uint64_t cap[2];
