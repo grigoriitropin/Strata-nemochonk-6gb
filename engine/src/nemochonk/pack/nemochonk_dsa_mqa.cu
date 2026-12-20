@@ -7,7 +7,7 @@
 //   - FP8_E4M3 (5.0 KiB/tok), K8V4_Paged (clamped finite half scales), BF16_Exact
 //   - Host-ring gather for 1M context
 //   - 16-token FP8 min/max bounding envelope pruning (bypassed when kv_len <= dsa_topk)
-//   - 8x8 tree causal mask & ragged C1..C8 batch slot KV tables
+//   - Ragged C1..C8 batch slot KV tables
 //   - Split-D accumulation past 32,768 cells
 // =============================================================================
 
@@ -165,20 +165,6 @@ inline void gather_kv_row_to_f32(
     }
 }
 
-inline bool is_kv_pos_visible(
-    uint32_t       s,
-    const uint8_t* causal_mask_8x8,
-    uint32_t       node_u,
-    uint32_t       prefix_len
-) noexcept {
-    if (causal_mask_8x8 == nullptr || s < prefix_len) {
-        return true;
-    }
-    const uint32_t a = s - prefix_len;
-    if (a >= kMaxSpecTreeNodes || node_u >= kMaxSpecTreeNodes) return false;
-    return causal_mask_8x8[node_u * kMaxSpecTreeNodes + a] != 0u;
-}
-
 } // namespace
 
 // -----------------------------------------------------------------------------
@@ -312,9 +298,6 @@ void dsa_lightning_select_topk(
     DsaWorkspace&         ws,
     uint32_t              M,
     const uint8_t*        active_mask,
-    const uint8_t*        causal_mask_8x8,
-    const uint32_t*       tree_node_ids,
-    const uint32_t*       tree_prefix_len,
     const uint8_t*        e8p_table,
     const CodecOps*       codec_ops
 ) {
@@ -353,18 +336,13 @@ void dsa_lightning_select_topk(
 
             const DsaKvCache& cache  = *row_caches[m];
             const uint32_t    kv_len = std::min(row_kv_lens[m], cache.len);
-            const uint32_t    node_u = (tree_node_ids != nullptr) ? tree_node_ids[m] : 0u;
-            const uint32_t    p_len  = (tree_prefix_len != nullptr) ? tree_prefix_len[m] : kv_len;
 
             // Completely bypass indexer projections & scoring when kv_len <= dsa_topk
             if (kv_len <= topk) {
-                uint32_t cnt = 0u;
                 for (uint32_t s = 0u; s < kv_len; ++s) {
-                    if (is_kv_pos_visible(s, causal_mask_8x8, node_u, p_len)) {
-                        idx_dst[cnt++] = static_cast<int32_t>(s);
-                    }
+                    idx_dst[s] = static_cast<int32_t>(s);
                 }
-                out_counts[m] = cnt;
+                out_counts[m] = kv_len;
                 continue;
             }
 
@@ -475,7 +453,6 @@ void dsa_lightning_select_topk(
                 const uint32_t s_end  = std::min(kv_len, s_base + kDsaKvPageTokens);
 
                 for (uint32_t s = s_base; s < s_end; ++s) {
-                    if (!is_kv_pos_visible(s, causal_mask_8x8, node_u, p_len)) continue;
                     const uint8_t* ik_s = pg.ik_fp8.data() + static_cast<size_t>(s - s_base) * idx_dim;
                     float score = 0.0f;
                     for (uint32_t h = 0u; h < idx_heads; ++h) {
@@ -523,10 +500,7 @@ void mqa_latent512_chunk64_attend(
     const uint32_t*       topk_counts,
     float*                attn_out,
     uint32_t              M,
-    const uint8_t*        active_mask,
-    const uint8_t*        causal_mask_8x8,
-    const uint32_t*       tree_node_ids,
-    const uint32_t*       tree_prefix_len
+    const uint8_t*        active_mask
 ) {
     stream.enqueue([=, &cfg, &params]() {
         const uint32_t q_heads  = cfg.dsa_q_heads;
@@ -553,17 +527,13 @@ void mqa_latent512_chunk64_attend(
 
             const DsaKvCache& cache  = *row_caches[m];
             const uint32_t    kv_len = std::min(row_kv_lens[m], cache.len);
-            const uint32_t    node_u = (tree_node_ids != nullptr) ? tree_node_ids[m] : 0u;
-            const uint32_t    p_len  = (tree_prefix_len != nullptr) ? tree_prefix_len[m] : kv_len;
 
             const int32_t* sel_ptr = nullptr;
             uint32_t       n_sel   = 0u;
             if (kv_len <= topk_cap) {
                 sel_local.clear();
                 for (uint32_t s = 0u; s < kv_len; ++s) {
-                    if (is_kv_pos_visible(s, causal_mask_8x8, node_u, p_len)) {
-                        sel_local.push_back(static_cast<int32_t>(s));
-                    }
+                    sel_local.push_back(static_cast<int32_t>(s));
                 }
                 sel_ptr = sel_local.data();
                 n_sel   = static_cast<uint32_t>(sel_local.size());
@@ -675,10 +645,7 @@ void dsa_sublayer_forward(
     float*                u_mix,
     DsaWorkspace&         ws,
     uint32_t              M,
-    bool                  single_slot_contiguous,
     const uint8_t*        active_mask,
-    const uint8_t*        causal_mask_8x8,
-    const uint32_t*       tree_node_ids,
     const uint8_t*        e8p_table,
     const CodecOps*       codec_ops
 ) {
@@ -691,7 +658,6 @@ void dsa_sublayer_forward(
         const uint32_t q_dim    = cfg.dsa_q_heads * cfg.dsa_head_dim;
         const uint32_t head_dim = cfg.dsa_head_dim;
         const uint32_t idx_dim  = cfg.dsa_idx_dim;
-        const uint32_t base_len = (single_slot_contiguous && row_caches[0] != nullptr) ? row_caches[0]->len : 0u;
 
         std::vector<float> ik_raw(idx_dim, 0.0f);
         const float* knw = params.idx_k_norm_w.empty() ? nullptr : params.idx_k_norm_w.data();
@@ -712,7 +678,6 @@ void dsa_sublayer_forward(
                 std::fill_n(vm, head_dim, 0.0f);
                 std::fill_n(ikm, idx_dim, 0.0f);
                 ws.row_kv_lens[m] = 0u;
-                ws.tree_prefix[m] = 0u;
                 continue;
             }
 
@@ -730,33 +695,21 @@ void dsa_sublayer_forward(
             layernorm_row(ik_raw.data(), knw, knb, ikm, idx_dim, 1e-6f);
 
             DsaKvCache* c = row_caches[m];
-            ws.tree_prefix[m] = base_len;
             dsa_append_kv_token(*c, km, vm, ikm);
             ws.row_kv_lens[m] = c->len;
-        }
-
-        if (causal_mask_8x8 != nullptr && single_slot_contiguous && row_caches[0] != nullptr) {
-            const uint32_t total_len = row_caches[0]->len;
-            for (uint32_t m = 0u; m < M; ++m) {
-                ws.row_kv_lens[m] = total_len;
-                ws.tree_prefix[m] = base_len;
-            }
         }
     });
 
     dsa_lightning_select_topk(
         stream, cfg, params, x_mix, row_caches, ws.row_kv_lens.data(),
         ws.topk_indices.data(), ws.topk_counts.data(), ws, M,
-        active_mask, causal_mask_8x8, tree_node_ids,
-        (causal_mask_8x8 != nullptr) ? ws.tree_prefix.data() : nullptr,
-        e8p_table, codec_ops
+        active_mask, e8p_table, codec_ops
     );
 
     mqa_latent512_chunk64_attend(
         stream, cfg, params, ws.q.data(), row_caches, ws.row_kv_lens.data(),
         ws.topk_indices.data(), ws.topk_counts.data(), ws.attn_out.data(), M,
-        active_mask, causal_mask_8x8, tree_node_ids,
-        (causal_mask_8x8 != nullptr) ? ws.tree_prefix.data() : nullptr
+        active_mask
     );
 
     stream.enqueue([=, &cfg, &params, &ws]() {

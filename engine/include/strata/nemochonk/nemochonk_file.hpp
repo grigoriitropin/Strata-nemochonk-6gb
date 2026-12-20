@@ -74,7 +74,6 @@ struct DryRunPlanOptions {
     uint64_t      requested_context = 32768ull;
     KvCacheFormat kv_format         = KvCacheFormat::FP8_E4M3;
     uint32_t      running_slots     = 1u;
-    bool          include_dmtp5     = false;
     bool          unified_memory    = false;
 };
 
@@ -168,7 +167,6 @@ public:
         uint64_t      requested_context = 32768ull,
         KvCacheFormat kv_format         = KvCacheFormat::FP8_E4M3,
         uint32_t      running_slots     = 1u,
-        bool          include_dmtp5     = false,
         bool          unified_memory    = false
     ) const;
 

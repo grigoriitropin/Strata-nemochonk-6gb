@@ -65,9 +65,6 @@ void quantize_q8_1_g64(const float* x, BlockQ8_1_G64* out, size_t n) noexcept;
 // Apply normalized 64-wide Block-Hadamard transform (s_xform=2) in-place or out-of-place
 void fwht64_f32(const float* in, float* out, size_t n) noexcept;
 
-// Exact dequantization of n weights (n % 256 == 0) from S_K wire bytes -> float32
-void dequant_sk_row(const uint8_t* raw, SkCode code, float* out, size_t n) noexcept;
-
 // Exact quantized dot product of 1 S_K row with Q8_1_G64 activations (dispatches AVX-512 VNNI -> AVX2 -> scalar)
 float dot_sk_q8_1_row(const uint8_t* raw, SkCode code, const BlockQ8_1_G64* x, size_t n) noexcept;
 
@@ -83,71 +80,5 @@ void gemm_sk_q8_1(
 
 // Runtime ISA name ("avx512-vnni", "avx2", "neon-dotprod", or "scalar")
 const char* active_sk_isa() noexcept;
-
-// --- .strata v1.1 Lossless Native Codecs (SF4=NVFP4 & MX8=MXFP8) & Paired 2-Row Down (SB_0..SB_8) ---
-
-// Decode 1 row of ncols (ncols % 16 == 0) SF4 (NVFP4) weights:
-// packed_e2m1: [ncols/2] uint8 (low nibble = even col, high nibble = odd col)
-// scales_e4m3: [ncols/16] uint8 (F8_E4M3FN)
-// outer_scale = amax / denom
-void dequant_sf4_row(
-    const uint8_t* packed_e2m1,
-    const uint8_t* scales_e4m3,
-    float outer_scale,
-    float* out,
-    size_t ncols) noexcept;
-
-// Fast dot product of 1 SF4 row against float32 x (uses 1-instruction pshufb/vtbl register LUT on AVX512/AVX2/NEON)
-float dot_sf4_f32_row(
-    const uint8_t* packed_e2m1,
-    const uint8_t* scales_e4m3,
-    float outer_scale,
-    const float* x,
-    size_t ncols) noexcept;
-
-// Decode 1 row of ncols (ncols % 32 == 0) MX8 (MXFP8) weights:
-// weights_e4m3: [ncols] uint8 (F8_E4M3FN)
-// scales_ue8m0: [ncols/32] uint8 (2^(e - 127))
-void dequant_mx8_row(
-    const uint8_t* weights_e4m3,
-    const uint8_t* scales_ue8m0,
-    float* out,
-    size_t ncols) noexcept;
-
-// Dense float32 dot product (the CPU backend's trunk matmuls, attention scores): 4 accumulators of the tier's vector width (AVX-512 / AVX2 / NEON), plain 4-accumulator
-// C++ in the base tier.  Sums in lane order: differs from a sequential sum by float rounding only.
-float dot_f32(const float* a, const float* b, size_t n) noexcept;
-
-float dot_mx8_f32_row(
-    const uint8_t* weights_e4m3,
-    const uint8_t* scales_ue8m0,
-    const float* x,
-    size_t ncols) noexcept;
-
-// Paired 2-row S_K decode/GEMV/GEMM for ncols % 256 == 128 (e.g. Inkling 2 Mini w2 [2304, 1152]):
-// Each pair (2r, 2r+1) packs 2 * ncols weights into (2*ncols)/256 exact super-blocks (SB_0..SB_8).
-void dequant_paired2_sk_rows(
-    const uint8_t* pair_raw,
-    SkCode code,
-    float* out_row0,
-    float* out_row1,
-    size_t ncols) noexcept;
-
-void gemv_paired2_sk_q8_1(
-    const uint8_t* weights,
-    SkCode code,
-    const BlockQ8_1_G64* x,
-    float* out,
-    size_t nrows,  // even
-    size_t ncols) noexcept;
-
-void gemm_paired2_sk_q8_1(
-    const uint8_t* weights,
-    SkCode code,
-    const BlockQ8_1_G64* xs,  // [m, ncols/64]
-    float* out,               // [m, nrows]
-    size_t nrows,             // even
-    size_t ncols,
-    size_t m) noexcept;
 
 }  // namespace strata::quant::sk

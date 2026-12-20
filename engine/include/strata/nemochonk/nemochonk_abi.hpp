@@ -51,14 +51,11 @@ inline constexpr uint32_t kSubgroupWeights      = 64u;    // 4 x 64w sub-groups 
 inline constexpr uint32_t kMxfp4BlockWeights    = 32u;    // OCP MXFP4 UE8M0 block width
 inline constexpr uint32_t kVmmGranuleBytes      = 2u * 1024u * 1024u; // 2 MiB physical VMM granule
 inline constexpr uint32_t kMaxRunningSlots      = 8u;     // C1 .. C8 continuous batching support
-inline constexpr uint32_t kMaxSpecTreeNodes     = 8u;     // Target tree verify width per slot
-inline constexpr uint32_t kMaxBatchVerifyRows   = kMaxRunningSlots * kMaxSpecTreeNodes; // 64 rows max
-inline constexpr uint32_t kMaxSpecTreeDepth     = 6u;     // Anchor (0) + 5 DMTP draft steps (1..5)
-inline constexpr uint32_t kDefaultDraftCtxRows  = 1024u;  // Live prompt/output dynamic vocab rows
+inline constexpr uint32_t kMaxTreeNodes         = 8u;     // max rows per slot
+inline constexpr uint32_t kMaxBatchRows         = kMaxRunningSlots * kMaxTreeNodes; // 64 rows max
 
 inline constexpr uint8_t kStrataMagicV12[8] = {'S', 'T', 'R', 'A', 'T', 'A', '\0', '\x01'};
 inline constexpr uint8_t kSelfCheckMagic[8] = {'S', 'T', 'C', 'H', 'K', '3',  '1',  '\0'};
-inline constexpr uint8_t kDmtp5Magic[8]     = {'D', 'M', 'T', 'P', '5', 'V',  '3',  '1'};
 
 STRATA_NC_HD constexpr uint64_t align_up_u64(uint64_t v, uint64_t a) noexcept {
     return ((v + a - 1ull) / a) * a;
@@ -151,7 +148,7 @@ static_assert(sizeof(StrataSectionEntryV12) == 64);
 struct StrataFileHeaderV12 {
     uint8_t               magic[8];             // +0x0000: "STRATA\0\x01"
     uint32_t              flags;                // +0x0008: 1 = v1.2 16K + mixed codecs (bit 8 = multi-part v1.3)
-    uint16_t              profile;              // +0x000C: 0=TieredCore, 1=UnifiedCore, 3=VisionShard, 4=DrafterShard
+    uint16_t              profile;              // +0x000C: 0=TieredCore, 1=UnifiedCore
     uint16_t              num_sections;         // +0x000E: 6
     uint16_t              tile_layout_id;       // +0x0010: 1 (< 4096 selects 0x20 section table)
     uint16_t              part_index;           // +0x0012: 0 for single-file, 1..N for multi-part (-01.strata .. -NN.strata)
@@ -190,22 +187,6 @@ struct StrpProfileRecord {
     uint32_t slab_bytes;
 };
 static_assert(sizeof(StrpProfileRecord) == 16);
-
-struct DMTP5Header {
-    uint8_t  magic[8];               // "DMTP5V31"
-    uint32_t version;                // 310
-    uint32_t num_continuation_slots; // 4 (MTP-2..5 parallel slots after exact Pass-1 MTP-1)
-    uint32_t lora_rank;              // 64
-    uint32_t pinned_top_experts;     // 64
-    uint32_t screen_vocab_size;      // 32768 (production) or scaled in tiny fixture
-    uint32_t max_tree_nodes;         // 8
-    float    dcut_entropy_thresh;    // 2.4f
-    float    dcut_min_cum_conf;      // 0.35f
-    uint32_t litetree_proj_dim;      // 64
-    uint32_t dynamic_ctx_rows;       // 1024 dynamic prompt/output vocab rows
-    uint8_t  reserved[16];
-};
-static_assert(sizeof(DMTP5Header) == 64);
 
 struct Section5SelfCheckHeader {
     uint8_t  magic[8];    // "STCHK31\0"
@@ -354,10 +335,6 @@ struct ModelConfig {
     float       rms_eps               = 1e-5f;
     bool        expert_norm_absorbed  = true;
 
-    // Section-2 Draft Screening Head
-    uint32_t    screen_vocab_size     = 32768u;
-    uint32_t    draft_ctx_rows        = kDefaultDraftCtxRows;
-
     std::vector<MegatronBlockDesc> blocks = make_production_44_blocks();
 
     uint32_t gdp_q_dim() const noexcept { return gdp_heads * gdp_dk; }                   // 3072
@@ -394,9 +371,6 @@ enum class TargetArchFamily : uint8_t {
     HipStrixHaloGfx1151    = 15, // Ryzen AI Max+ 395 (40 CU RDNA3.5 + 128 GB UMA zero-copy + Zen 5 AVX-512)
     HipRdna4Gfx1201        = 16, // RX 9070 XT / Radeon AI PRO R9700 (GPU_MAX_HW_QUEUES=1 + sysfs cap + FP8/IU8 WMMA)
 
-    // Apple Silicon Metal (macOS UMA)
-    MetalAppleSiliconUma   = 20, // M1/M2/M3/M4/M5 Max/Ultra (16 KiB zero-copy MTLStorageModeShared + simdgroup_matrix)
-
     // Intel SYCL / Level Zero (XMX)
     SyclXeHpg              = 30, // Arc A770 / A750 (SG16 XMX)
     SyclXe2Battlemage      = 31, // Arc B580 / Pro B70 (SG16 select_from_group + 8x16x32 INT8 XMX)
@@ -423,7 +397,6 @@ STRATA_NC_HD constexpr const char* target_arch_name(TargetArchFamily f) noexcept
         case TargetArchFamily::HipRdna3Gfx1100:        return "hip-rdna3-gfx1100";
         case TargetArchFamily::HipStrixHaloGfx1151:    return "hip-strix-halo-gfx1151-uma";
         case TargetArchFamily::HipRdna4Gfx1201:        return "hip-rdna4-gfx1201";
-        case TargetArchFamily::MetalAppleSiliconUma:   return "metal-apple-silicon-uma";
         case TargetArchFamily::SyclXeHpg:              return "sycl-xe-hpg";
         case TargetArchFamily::SyclXe2Battlemage:      return "sycl-xe2-battlemage";
         case TargetArchFamily::SyclXe3Uma:             return "sycl-xe3-uma";
@@ -435,7 +408,6 @@ STRATA_NC_HD constexpr const char* target_arch_name(TargetArchFamily f) noexcept
 STRATA_NC_HD constexpr bool is_uma_target(TargetArchFamily f) noexcept {
     return f == TargetArchFamily::CudaDgxSparkSm121 ||
            f == TargetArchFamily::HipStrixHaloGfx1151 ||
-           f == TargetArchFamily::MetalAppleSiliconUma ||
            f == TargetArchFamily::SyclXe3Uma;
 }
 

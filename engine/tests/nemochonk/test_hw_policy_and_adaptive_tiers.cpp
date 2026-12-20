@@ -42,9 +42,9 @@ void check_cond(bool ok, const char* expr, int line) {
 
 #define CHECK(expr) check_cond(static_cast<bool>(expr), #expr, __LINE__)
 
-void test_all_20_hardware_targets() {
+void test_all_hardware_targets() {
     const auto& all = all_target_arch_families();
-    CHECK(all.size() == 20u);
+    CHECK(all.size() == 19u);
 
     // Pascal sm_60 vs sm_61
     const auto p60 = query_hw_policy(TargetArchFamily::CudaPascalSm60_61, 6, 0);
@@ -85,7 +85,7 @@ void test_all_20_hardware_targets() {
     CHECK(rdna3.hip_wave32 && rdna3.rdna3_wmma_iu8_w32 && rdna3.rdna3_v_perm_e2m1_2cycle);
     const auto strix = get_hw_policy(TargetArchFamily::HipStrixHaloGfx1151);
     CHECK(strix.uma_zero_copy && strix.zero_pcie_staging && strix.mall_bypass_mib == 32u);
-    CHECK(compute_vram_reserve_bytes(TargetArchFamily::HipStrixHaloGfx1151, false) == 0ull);
+    CHECK(compute_vram_reserve_bytes(TargetArchFamily::HipStrixHaloGfx1151) == 0ull);
 
     const auto r9700 = get_hw_policy(TargetArchFamily::HipRdna4Gfx1201);
     CHECK(r9700.hip_single_hw_queue_required && r9700.amdgpu_sysfs_vram_required && r9700.mall_bypass_mib == 64u);
@@ -93,17 +93,10 @@ void test_all_20_hardware_targets() {
     const char* q_env = std::getenv("GPU_MAX_HW_QUEUES");
     CHECK(q_env != nullptr && std::string(q_env) == "1");
 
-    // Apple Silicon Metal & Intel SYCL SG16
-    const auto mac = get_hw_policy(TargetArchFamily::MetalAppleSiliconUma);
-    CHECK(mac.uma_zero_copy && mac.metal_shared_zero_copy_16k && mac.metal_simdgroup_8x8);
+    // Intel SYCL SG16
     const auto bmg = get_hw_policy(TargetArchFamily::SyclXe2Battlemage);
     CHECK(bmg.sycl_sg16_mandatory && bmg.sub_group_size == 16u &&
           bmg.sycl_select_from_group_e2m1_lut && bmg.sycl_xmx_8x16x32_int8_joint_matrix);
-
-    // Windows WDDM reserve check
-    const uint64_t linux_res = compute_vram_reserve_bytes(TargetArchFamily::CudaBlackwellSm100_120, false);
-    const uint64_t wddm_res  = compute_vram_reserve_bytes(TargetArchFamily::CudaBlackwellSm100_120, true);
-    CHECK(wddm_res > linux_res);
 }
 
 void test_amdgpu_sysfs_reader(const fs::path& tmp_dir) {
@@ -280,7 +273,7 @@ int main() {
     fs::remove_all(tmp_dir);
     fs::create_directories(tmp_dir);
 
-    test_all_20_hardware_targets();
+    test_all_hardware_targets();
     test_amdgpu_sysfs_reader(tmp_dir);
     test_adaptive_tier_store_learning_vmm_and_peer(tmp_dir);
 

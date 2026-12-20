@@ -14,7 +14,7 @@ void Engine::setup_experts_peer() {
     const size_t used_now = tb - fb;
     size_t budget_total = tb;
     if (vram_cap_gib > 0) budget_total = std::min<size_t>(tb, (size_t)(vram_cap_gib * 1073741824.0));
-    const size_t reserve0 = (size_t)(acfg.reserve_gib * 1073741824.0) + (size_t)(vision_gib_plan * 1073741824.0) + (96ull << 20);
+    const size_t reserve0 = (size_t)(acfg.reserve_gib * 1073741824.0) + (96ull << 20);
     uint64_t cap[2];
     cap[0] = budget_total > used_now + reserve0 ? budget_total - used_now - reserve0 : 0;
     {
@@ -40,7 +40,7 @@ void Engine::setup_experts_peer() {
     ncx::ExpDesc* d_tab0 = nullptr;
     if (!peer->load_shards(pack, pp, d_tab0, err)) { std::fprintf(stderr, "[ncx] peer: %s\n", err.c_str()); std::exit(8); }
     CK(cudaSetDevice(0));
-    bytes_experts = (size_t)peer->shard_bytes(0);
+    bytes_experts = (size_t)(peer->shard_bytes(0) + peer->shard_bytes(1));  // both GPUs: expert_cache_mib reports the full EP-2 set
     tier.full = true;  // fully resident: bench stats report hit rate 1.0 and no SSD reads
     tier.slot_bytes = 0;
     std::fprintf(stderr,

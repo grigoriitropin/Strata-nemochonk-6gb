@@ -88,18 +88,6 @@ struct NcConfig {
     bool router_bias_in_score_space = true; // true: sigmoid(logits)+bias, false: logits+bias
     float clamp_scale = 16.0f;
 
-    // MTP
-    bool has_mtp = true;
-    int gguf_mtp_block = -1;  // trailing NextN block in a combined GGUF
-    int mtp_depth = 3;
-    int mtp_n_layers = 1;
-    bool mtp_is_moe = true;
-    bool mtp_shortcut_moe = false;
-    int mtp_dsa_topk = 2048;
-    int mtp_dsa_n_heads = 4;
-    int mtp_dsa_head_dim = 128;
-    float mtp_dsa_norm_eps = 1e-6f;
-
     // Hybrid pattern & derived 40 blocks
     std::string hybrid_layer_pattern;
     std::vector<BlockSpec> blocks;
@@ -112,7 +100,6 @@ struct NcConfig {
     int gdp_k_dim() const { return gdp_n_qk_heads * gdp_num_householder * gdp_qk_head_dim; }
     int gdp_v_dim() const { return gdp_n_v_heads * gdp_num_householder * gdp_v_head_dim; }
     int gdp_o_dim() const { return gdp_n_v_heads * gdp_v_head_dim; }
-    int gdp_conv_dim() const { return gdp_q_dim() + gdp_k_dim() + gdp_v_dim(); }
     int num_blocks() const { return (int)blocks.size(); }
 };
 
@@ -236,7 +223,7 @@ inline bool parse_nc_config(const std::string& params_json_path, NcConfig& cfg, 
         err = "cannot read params.json at " + params_json_path;
         return false;
     }
-    std::string dsa_obj, moe_obj, gdp_obj, resid_obj, mtp_obj;
+    std::string dsa_obj, moe_obj, gdp_obj, resid_obj;
     bool ok = detail::walk_object(text, [&](const std::string& k, detail::JsonCursor& cur) -> bool {
         double v = 0;
         bool b = false;
@@ -258,7 +245,6 @@ inline bool parse_nc_config(const std::string& params_json_path, NcConfig& cfg, 
         if (k == "moe" && cur.extract_raw_object(moe_obj)) return true;
         if (k == "gdp" && cur.extract_raw_object(gdp_obj)) return true;
         if (k == "residual" && cur.extract_raw_object(resid_obj)) return true;
-        if (k == "mtp" && cur.extract_raw_object(mtp_obj)) return true;
         return false;
     });
     if (!ok) {
@@ -339,30 +325,6 @@ inline bool parse_nc_config(const std::string& params_json_path, NcConfig& cfg, 
             });
         }
     }
-    if (!mtp_obj.empty()) {
-        cfg.has_mtp = true;
-        std::string mtp_dsa;
-        detail::walk_object(mtp_obj, [&](const std::string& k, detail::JsonCursor& cur) -> bool {
-            double v = 0; bool b = false;
-            if (k == "n_layers" && cur.parse_number(v)) { cfg.mtp_n_layers = (int)v; return true; }
-            if (k == "depth" && cur.parse_number(v)) { cfg.mtp_depth = (int)v; return true; }
-            if (k == "is_moe" && cur.parse_bool(b)) { cfg.mtp_is_moe = b; return true; }
-            if (k == "shortcut_moe" && cur.parse_bool(b)) { cfg.mtp_shortcut_moe = b; return true; }
-            if (k == "dsa" && cur.extract_raw_object(mtp_dsa)) return true;
-            return false;
-        });
-        if (!mtp_dsa.empty()) {
-            detail::walk_object(mtp_dsa, [&](const std::string& k, detail::JsonCursor& cur) -> bool {
-                double v = 0;
-                if (k == "topk" && cur.parse_number(v)) { cfg.mtp_dsa_topk = (int)v; return true; }
-                if (k == "n_heads" && cur.parse_number(v)) { cfg.mtp_dsa_n_heads = (int)v; return true; }
-                if (k == "head_dim" && cur.parse_number(v)) { cfg.mtp_dsa_head_dim = (int)v; return true; }
-                if (k == "norm_eps" && cur.parse_number(v)) { cfg.mtp_dsa_norm_eps = (float)v; return true; }
-                return false;
-            });
-        }
-    }
-
     std::vector<std::string> share_modes;
     if (!cfg.dsa_sharing.empty()) {
         std::stringstream ss(cfg.dsa_sharing);
@@ -423,7 +385,6 @@ inline bool parse_nc_config_from_gguf(const NcGgufDir& gguf, NcConfig& cfg, std:
     cfg = NcConfig();
     cfg.is_gguf = true;
     cfg.gdp_hh_outer = true;
-    cfg.has_mtp = false;
 
     const auto* arch = gguf.get_meta("general.architecture");
     if (!arch || arch->str != "nemochonk") {
@@ -452,10 +413,6 @@ inline bool parse_nc_config_from_gguf(const NcGgufDir& gguf, NcConfig& cfg, std:
         return false;
     }
     const int n_blocks = total_blocks - static_cast<int>(nextn_blocks);
-    if (nextn_blocks == 1) {
-        cfg.gguf_mtp_block = n_blocks;
-        cfg.mtp_shortcut_moe = gguf.has("blk." + std::to_string(n_blocks) + ".ffn_pre_exp_norm.weight");
-    }
 
     cfg.dim = get_i("nemochonk.embedding_length", 3072);
     cfg.max_position_embeddings = get_i("nemochonk.context_length", 1048576);
@@ -584,8 +541,6 @@ inline bool parse_nc_config_from_gguf(const NcGgufDir& gguf, NcConfig& cfg, std:
     }
 
     cfg.n_sublayers = (int)cfg.hybrid_layer_pattern.size();
-    cfg.has_mtp = cfg.gguf_mtp_block >= 0 ||
-        gguf.has("mtp.0.attn_norm.weight") || gguf.has("mtp_layers.0.attention_norm.weight");
     return true;
 }
 

@@ -18,11 +18,7 @@ void configure_l0_v2_immediate_command_lists() {
     // Enable Level Zero V2 Immediate Command Lists for ultra-low-latency dispatch
     auto set_if_unset = [](const char* name, const char* val) {
         if (!std::getenv(name)) {
-#ifdef _WIN32
-            _putenv_s(name, val);
-#else
             setenv(name, val, 0);
-#endif
         }
     };
     set_if_unset("UR_L0_USE_IMMEDIATE_COMMANDLISTS", "1");

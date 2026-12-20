@@ -6,10 +6,7 @@
 //      Section-0 JSON + binary STKN loading, O(N log N) BPE + byte fallback),
 //      `Utf8StreamDetokenizer` (split emoji/CJK streaming without U+FFFD), and
 //      `TekkenChatFormatter` (chat turns, tools, reasoning, tool-call parsing).
-//   B. `SuffixAutomatonDrafter` (0-VRAM online SAM `extend`, sliding window,
-//      code-refactor continuation drafting up to 7 tokens + branches,
-//      standalone `LiteTree`, and `fuse_into_dmtp5_tree` into slots 6..7).
-//   C. `JsonSchemaGrammarMask` (262,144-token scale check = 4096 uint64 words,
+//   B. `JsonSchemaGrammarMask` (262,144-token scale check = 4096 uint64 words,
 //      <= 128 B cloneable state, exact bitset vs brute-force parity) and
 //      `BitplaneGrammarEvaluator` (Stage-1 grammar pre-filtering with 0 illegal
 //      Stage-2 rows, 100% legal-argmax parity, and full JSON tool-call decode).
@@ -17,8 +14,6 @@
 
 #include "strata/nemochonk/nemochonk_bitplane_head.hpp"
 #include "strata/nemochonk/nemochonk_grammar_mask.hpp"
-#include "strata/nemochonk/nemochonk_spec_graph.hpp"
-#include "strata/nemochonk/nemochonk_suffix_drafter.hpp"
 #include "strata/nemochonk/nemochonk_tekken.hpp"
 
 #include <chrono>
@@ -119,30 +114,6 @@ std::string build_minimal_tekken_json(uint32_t vocab_size, uint32_t num_special)
     }
     j += "]}";
     return j;
-}
-
-void verify_tree_invariants(const SpecTreePlan& plan, uint32_t max_nodes) {
-    CHECK(plan.num_nodes >= 1u && plan.num_nodes <= max_nodes);
-    CHECK(plan.nodes[0].parent_idx == -1);
-    CHECK(plan.nodes[0].depth == 0u);
-    for (uint32_t u = 1u; u < plan.num_nodes; ++u) {
-        const int32_t p = plan.nodes[u].parent_idx;
-        CHECK(p >= 0 && p < static_cast<int32_t>(u));
-        CHECK(plan.nodes[u].depth == plan.nodes[static_cast<size_t>(p)].depth + 1u);
-        CHECK(plan.nodes[u].depth < kMaxSpecTreeDepth);
-        // Causal mask: u attends to itself and all its ancestors, and NO non-ancestors
-        CHECK(plan.causal_mask[u][u] == 1u);
-        CHECK(plan.causal_mask[u][0] == 1u);
-        CHECK(plan.causal_mask[u][p] == 1u);
-        for (uint32_t v = u + 1u; v < kMaxSpecTreeNodes; ++v) {
-            CHECK(plan.causal_mask[u][v] == 0u);
-        }
-        uint8_t expected_bits = 0u;
-        for (uint32_t v = 0u; v < kMaxSpecTreeNodes; ++v) {
-            if (plan.causal_mask[u][v]) expected_bits |= static_cast<uint8_t>(1u << v);
-        }
-        CHECK(plan.causal_row_bits[u] == expected_bits);
-    }
 }
 
 void test_tekken_tokenizer_and_utf8_stream_and_chat() {
@@ -324,114 +295,6 @@ void test_tekken_tokenizer_and_utf8_stream_and_chat() {
     );
     CHECK(parsed_b.has_tool_calls && parsed_b.tool_calls.size() == 1u);
     CHECK(parsed_b.tool_calls[0].name == "get_weather");
-}
-
-void test_suffix_automaton_drafter_and_litetree_fusion() {
-    TekkenTokenizer tok = TekkenTokenizer::make_synthetic_tekken(2048u);
-
-    // 1. Code-refactor continuation scenario with primary & secondary branch alternatives
-    const std::string code_history =
-        "def process_items(items):\n"
-        "    result = []\n"
-        "    for item in items:\n"
-        "        result.append(item * 2)\n"
-        "    return result\n\n"
-        "def process_items(items):\n"
-        "    result = []\n"
-        "    for item in items:\n"
-        "        result.append(item + 1)\n"
-        "    return result\n\n"
-        "def process_items(items):\n"
-        "    result = []\n"
-        "    for item in items:\n"
-        "        result.append(item * 2)\n"
-        "    return result\n\n"
-        "def process_items(items):\n"
-        "    result = []\n";
-
-    const std::vector<int32_t> hist_ids = tok.encode(code_history, false, false, false);
-    const std::vector<int32_t> expected_cont = tok.encode("    for item in items:\n", false, false, false);
-    CHECK(expected_cont.size() >= 3u);
-
-    SuffixAutomatonDrafter sam;
-    CHECK(sam.gpu_vram_bytes() == 0u);
-    sam.extend_batch(hist_ids);
-    const SamStats st = sam.stats();
-    CHECK(st.gpu_vram_bytes == 0u);
-    CHECK(st.tape_size == hist_ids.size());
-    CHECK(st.num_states > 1u && st.num_states <= 2u * hist_ids.size());
-
-    // Walk context tail (last <= 32 tokens)
-    const size_t tail_len = std::min<size_t>(32u, hist_ids.size());
-    const int32_t* tail_ptr = hist_ids.data() + (hist_ids.size() - tail_len);
-    const int32_t anchor = hist_ids.back();
-
-    const SamDraftResult draft = sam.query_continuation(anchor, tail_ptr, static_cast<uint32_t>(tail_len));
-    CHECK(draft.matched);
-    CHECK(draft.match_len >= 4u);
-    CHECK(draft.primary_tokens.size() == 7u);
-    for (size_t i = 0u; i < std::min<size_t>(expected_cont.size(), draft.primary_tokens.size()); ++i) {
-        CHECK(draft.primary_tokens[i] == expected_cont[i]);
-    }
-
-    // Standalone LiteTree (`max_nodes = 8`)
-    const SpecTreePlan standalone = sam.draft_standalone_tree(anchor, tail_ptr, static_cast<uint32_t>(tail_len), 8u);
-    verify_tree_invariants(standalone, 8u);
-    CHECK(standalone.num_nodes >= 6u);
-    CHECK(standalone.nodes[0].token_id == anchor);
-    CHECK(standalone.nodes[1].token_id == expected_cont[0]);
-
-    // 2. Test `fuse_into_dmtp5_tree` into unused slots (6..7) & low-confidence slots (6..7)
-    // Case A: 6-node DMTP-5 tree (slots 6..7 free) where DMTP-5 diverges at step 2
-    SpecTreePlan dmtp_6{};
-    dmtp_6.num_nodes = 6u;
-    dmtp_6.nodes[0] = SpecTreeNode{anchor, -1, 0u, 1.00f, true};
-    dmtp_6.nodes[1] = SpecTreeNode{expected_cont[0], 0, 1u, 0.90f, true};
-    dmtp_6.nodes[2] = SpecTreeNode{99999, 1, 2u, 0.70f, true}; // DMTP-5 guessed wrong at depth 2
-    dmtp_6.nodes[3] = SpecTreeNode{99998, 2, 3u, 0.50f, true};
-    dmtp_6.nodes[4] = SpecTreeNode{99997, 3, 4u, 0.40f, true};
-    dmtp_6.nodes[5] = SpecTreeNode{99996, 4, 5u, 0.30f, true};
-    finalize_spec_tree_masks_and_taps(dmtp_6);
-
-    const uint32_t grafted_a = sam.fuse_into_dmtp5_tree(dmtp_6, tail_ptr, static_cast<uint32_t>(tail_len), 8u);
-    CHECK(grafted_a == 2u);
-    CHECK(dmtp_6.num_nodes == 8u);
-    verify_tree_invariants(dmtp_6, 8u);
-    CHECK(dmtp_6.nodes[6].parent_idx == 1 && dmtp_6.nodes[6].token_id == expected_cont[1]);
-    CHECK(dmtp_6.nodes[7].parent_idx == 6 && dmtp_6.nodes[7].token_id == expected_cont[2]);
-
-    // Case B: Full 8-node DMTP-5 tree with low-confidence forks in slots 6..7
-    SpecTreePlan dmtp_8 = dmtp_6;
-    dmtp_8.nodes[6] = SpecTreeNode{88881, 0, 1u, 0.12f, false};
-    dmtp_8.nodes[7] = SpecTreeNode{88882, 6, 2u, 0.08f, false};
-    finalize_spec_tree_masks_and_taps(dmtp_8);
-    const uint32_t grafted_b = sam.fuse_into_dmtp5_tree(dmtp_8, tail_ptr, static_cast<uint32_t>(tail_len), 8u);
-    CHECK(grafted_b == 2u);
-    verify_tree_invariants(dmtp_8, 8u);
-    CHECK(dmtp_8.nodes[6].token_id == expected_cont[1] && dmtp_8.nodes[6].parent_idx == 1);
-    CHECK(dmtp_8.nodes[7].token_id == expected_cont[2] && dmtp_8.nodes[7].parent_idx == 6);
-
-    // Case C: Match length < 3 must NOT fuse into DMTP-5 tree
-    SpecTreePlan dmtp_guard = dmtp_6;
-    dmtp_guard.num_nodes = 6u;
-    finalize_spec_tree_masks_and_taps(dmtp_guard);
-    SuffixAutomatonDrafter sam_short;
-    sam_short.extend_batch({10, 20, 30, 40, 10, 20}); // only 2-token match!
-    const int32_t t2[2] = {10, 20};
-    dmtp_guard.nodes[0].token_id = 20;
-    CHECK(sam_short.fuse_into_dmtp5_tree(dmtp_guard, t2, 2u, 8u) == 0u);
-
-    // 3. Sliding window bound check (`max_tokens = 128` across 400 tokens)
-    SamConfig win_cfg{};
-    win_cfg.max_tokens = 128u;
-    SuffixAutomatonDrafter sam_win(win_cfg);
-    for (int32_t i = 0; i < 400; ++i) {
-        sam_win.extend((i % 17) + 100);
-    }
-    const SamStats wst = sam_win.stats();
-    CHECK(wst.tape_size <= 128u);
-    CHECK(wst.window_rebuilds >= 2u);
-    CHECK(wst.gpu_vram_bytes == 0u);
 }
 
 JsonSchemaSpec make_weather_tool_schema() {
@@ -711,9 +574,8 @@ void test_bitplane_grammar_parity_and_tool_call_decode() {
 
 int main() {
     test_tekken_tokenizer_and_utf8_stream_and_chat();
-    test_suffix_automaton_drafter_and_litetree_fusion();
     test_grammar_262k_scale_and_bitmask_parity();
     test_bitplane_grammar_parity_and_tool_call_decode();
-    std::printf("PASS: test_tier2_tekken_sam_grammar (Tekken 262K BPE & streaming UTF-8, 0-VRAM SAM LiteTree, Stage-1 JSON Schema Bitplane)\n");
+    std::printf("PASS: test_tier2_tekken_sam_grammar (Tekken 262K BPE & streaming UTF-8, Stage-1 JSON Schema Bitplane)\n");
     return 0;
 }

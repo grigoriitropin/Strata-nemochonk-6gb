@@ -209,7 +209,6 @@ public:
     uint64_t graph_warmup_passes() const noexcept { return warmup_passes_; }
     uint64_t graph_launch_count() const noexcept;
     uint64_t executed_graph_nodes() const noexcept;
-    uint64_t skipped_conditional_nodes() const noexcept;
     uint64_t eager_chunk_count() const noexcept { return eager_chunks_; }
 
     const gpu::Stream& compute_stream() const noexcept { return compute_stream_; }
@@ -217,13 +216,12 @@ public:
 
 private:
     struct BucketGraphEntry {
-        uint32_t                         width = 1u;
-        std::unique_ptr<gpu::CondHandle> cond_active = std::make_unique<gpu::CondHandle>(1u);
-        gpu::GraphExec                   exec;
+        uint32_t       width = 1u;
+        gpu::GraphExec exec;
     };
 
     struct FixedBatchWorkspace {
-        uint32_t                   max_rows = kMaxBatchVerifyRows; // 64
+        uint32_t                   max_rows = kMaxBatchRows; // 64
         std::vector<int32_t>       row_token_ids;     // [64]
         std::vector<int32_t>       row_slots;         // [64]
         std::vector<uint8_t>       active_mask;       // [64]

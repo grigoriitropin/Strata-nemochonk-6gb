@@ -52,7 +52,3 @@ void launch_slice_out_bf16(const float* c, int M, int nn, int N, int n0, __nv_bf
     const size_t n = (size_t)M * nn;
     k_slice_out<__nv_bfloat16><<<(unsigned)((n + 255) / 256), 256, 0, st>>>(c, M, nn, N, n0, y);
 }
-void launch_slice_out_f32(const float* c, int M, int nn, int N, int n0, float* y, cudaStream_t st) {
-    const size_t n = (size_t)M * nn;
-    k_slice_out<float><<<(unsigned)((n + 255) / 256), 256, 0, st>>>(c, M, nn, N, n0, y);
-}

@@ -3,7 +3,7 @@
 //
 // Gated DeltaProduct (`GDP P=3` Householder) Sublayer Kernels:
 //   - Fused `w_gdp_in` projection (`[M, dim] -> [M, gdp_fused_in_dim]`)
-//   - 4-tap causal `conv1d + SiLU` (sequential, single-step, and tree `conv4_taps`)
+//   - 4-tap causal `conv1d + SiLU` (sequential and single-step)
 //   - Per-head `L2` normalization (`q * dk^-0.5`, `k`), `decay`, and `beta`
 //   - `[8, 128]` (`4 KiB` register tile) row-decoupled `GDP P=3` scan (`gdp_p3_forward`)
 //   - Chunk-64 WY parallel representation scan (`gdp_p3_chunk64_wy_forward`)
@@ -286,7 +286,6 @@ inline void gdp_conv1d_row_cpu(
     const float*          proj_row,
     const float*          conv_state_in,
     uint32_t              row_idx,
-    const int8_t*         taps_row, // nullable
     float*                q_norm_row,
     float*                k_norm_row,
     float*                v_conv_row,
@@ -316,27 +315,15 @@ inline void gdp_conv1d_row_cpu(
         }
         float acc = 0.0f;
         for (uint32_t j = 0u; j < 4u; ++j) {
+            const int32_t rel = static_cast<int32_t>(row_idx) - 3 + static_cast<int32_t>(j);
             float x_val = 0.0f;
-            if (taps_row != nullptr) {
-                const int8_t tap = taps_row[j];
-                if (tap < 0) {
-                    const int32_t hist_idx = 3 + static_cast<int32_t>(tap);
-                    x_val = (conv_state_in != nullptr && hist_idx >= 0 && hist_idx < 3)
-                          ? conv_state_in[static_cast<size_t>(c) * 3u + static_cast<size_t>(hist_idx)]
-                          : 0.0f;
-                } else {
-                    x_val = proj_all[static_cast<size_t>(tap) * fused_dim + c];
-                }
+            if (rel >= 0) {
+                x_val = proj_all[static_cast<size_t>(rel) * fused_dim + c];
             } else {
-                const int32_t rel = static_cast<int32_t>(row_idx) - 3 + static_cast<int32_t>(j);
-                if (rel >= 0) {
-                    x_val = proj_all[static_cast<size_t>(rel) * fused_dim + c];
-                } else {
-                    const int32_t hist_idx = 3 + rel;
-                    x_val = (conv_state_in != nullptr && hist_idx >= 0 && hist_idx < 3)
-                          ? conv_state_in[static_cast<size_t>(c) * 3u + static_cast<size_t>(hist_idx)]
-                          : 0.0f;
-                }
+                const int32_t hist_idx = 3 + rel;
+                x_val = (conv_state_in != nullptr && hist_idx >= 0 && hist_idx < 3)
+                      ? conv_state_in[static_cast<size_t>(c) * 3u + static_cast<size_t>(hist_idx)]
+                      : 0.0f;
             }
             acc += w_tap[j] * x_val;
         }
@@ -427,7 +414,6 @@ void gdp_conv1d_silu_l2_prep(
     float*                decay_out,
     float*                conv_pending,
     uint32_t              M,
-    const int8_t*         conv4_taps_flat,
     const uint8_t*        active_mask
 ) {
     stream.enqueue([=, &cfg, &params]() {
@@ -456,14 +442,13 @@ void gdp_conv1d_silu_l2_prep(
                 continue;
             }
             ++active_seq_count;
-            const int8_t* taps_row = (conv4_taps_flat != nullptr) ? (conv4_taps_flat + static_cast<size_t>(t) * 4u) : nullptr;
             gdp_conv1d_row_cpu(
                 cfg, params, proj_in, proj_in + static_cast<size_t>(t) * fused_dim,
-                conv_state_in, t, taps_row, qt, kt, vt, bt, dt
+                conv_state_in, t, qt, kt, vt, bt, dt
             );
         }
 
-        if (conv_pending != nullptr && conv4_taps_flat == nullptr) {
+        if (conv_pending != nullptr) {
             for (uint32_t c = 0u; c < conv_ch; ++c) {
                 float nw[3]{};
                 for (uint32_t j = 0u; j < 3u; ++j) {
@@ -810,7 +795,6 @@ void gdp_sublayer_forward(
     uint32_t              M,
     bool                  single_slot_contiguous,
     const uint8_t*        active_mask,
-    const int8_t*         conv4_taps_flat,
     GdpLazyCommitToken*   lazy_token,
     const uint8_t*        e8p_table,
     const CodecOps*       codec_ops
@@ -827,7 +811,7 @@ void gdp_sublayer_forward(
             compute_stream, cfg, params, ws.proj.data(), st->conv_state.data(),
             ws.q_norm.data(), ws.k_norm.data(), ws.v_conv.data(),
             ws.beta.data(), ws.decay.data(), st->conv_pending.data(),
-            M, conv4_taps_flat, active_mask
+            M, active_mask
         );
         gdp_p3_forward(
             compute_stream,
@@ -871,7 +855,7 @@ void gdp_sublayer_forward(
         const uint32_t fused_dim = cfg.gdp_fused_in_dim();
 
         // Track distinct slots touched in this window to initialize `pending` from `state` once
-        std::array<GdpLayerState*, kMaxBatchVerifyRows> touched{};
+        std::array<GdpLayerState*, kMaxBatchRows> touched{};
         uint32_t n_touched = 0u;
         auto is_touched = [&](GdpLayerState* ptr) -> bool {
             for (uint32_t i = 0u; i < n_touched; ++i) {
@@ -912,7 +896,7 @@ void gdp_sublayer_forward(
             // Single-step conv1d against `st->conv_pending` (using 3 historical taps)
             gdp_conv1d_row_cpu(
                 cfg, params, proj_row, proj_row,
-                st->conv_pending.data(), 0u, nullptr, qr, kr, vr, br, dr
+                st->conv_pending.data(), 0u, qr, kr, vr, br, dr
             );
             // Advance `st->conv_pending` by 1 token
             for (uint32_t c = 0u; c < conv_ch; ++c) {
@@ -955,7 +939,7 @@ void gdp_sublayer_forward(
         compute_stream.record(ev_ready);
         aux_commit_stream->wait_event(ev_ready);
         aux_commit_stream->enqueue([=]() {
-            std::array<GdpLayerState*, kMaxBatchVerifyRows> committed{};
+            std::array<GdpLayerState*, kMaxBatchRows> committed{};
             uint32_t n_committed = 0u;
             for (uint32_t r = 0u; r < M; ++r) {
                 if (active_mask != nullptr && active_mask[r] == 0u) continue;
@@ -976,7 +960,7 @@ void gdp_sublayer_forward(
         lazy_token->pending = true;
     } else {
         compute_stream.enqueue([=]() {
-            std::array<GdpLayerState*, kMaxBatchVerifyRows> committed{};
+            std::array<GdpLayerState*, kMaxBatchRows> committed{};
             uint32_t n_committed = 0u;
             for (uint32_t r = 0u; r < M; ++r) {
                 if (active_mask != nullptr && active_mask[r] == 0u) continue;

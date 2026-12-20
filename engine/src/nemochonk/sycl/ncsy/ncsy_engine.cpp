@@ -229,16 +229,7 @@ void Engine::load(const Opts& op) {
     if (!ents.empty()) {
         double ram_budget = o.ram_gib;
         if (ram_budget < 0) {
-#ifdef _WIN32
-            K32EmptyWorkingSet(GetCurrentProcess());  // the mapped pack pages touched so far go back to the standby list (still cached, counted as available)
-            MEMORYSTATUSEX ms;
-            ms.dwLength = sizeof(ms);
-            GlobalMemoryStatusEx(&ms);
-            ram_budget = static_cast<double>(ms.ullAvailPhys) / 1073741824.0 - 8.0;
-            std::fprintf(stderr, "[ncsy] available RAM %.2f GiB of %.2f GiB\n", ms.ullAvailPhys / 1073741824.0, ms.ullTotalPhys / 1073741824.0);
-#else
             ram_budget = 8.0;
-#endif
         }
         std::fprintf(stderr, "[ncsy] RAM tier budget %.2f GiB\n", ram_budget);
         if (ram_budget > 0.1) {

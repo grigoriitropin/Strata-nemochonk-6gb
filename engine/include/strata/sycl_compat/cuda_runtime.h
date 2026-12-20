@@ -67,11 +67,7 @@ struct Runtime {
     Runtime() {
         // STRATA_SY_RELAXED_LIMITS=1: allocations above the 4 GiB per-allocation limit of Alchemist (Level Zero maxMemAllocSize); must be set before the first SYCL call creates the Level Zero adapter
         if (const char* r = std::getenv("STRATA_SY_RELAXED_LIMITS")) if (r[0] == '1') {
-#ifdef _WIN32
-            _putenv_s("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS", "1");
-#else
             setenv("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS", "1", 1);
-#endif
         }
         // Level Zero GPUs first (ONEAPI_DEVICE_SELECTOR=level_zero:gpu narrows the list already); other backends only when there is no Level Zero GPU
         for (int pass = 0; pass < 2 && devs.empty(); ++pass)

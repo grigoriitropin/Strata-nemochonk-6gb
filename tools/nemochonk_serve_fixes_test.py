@@ -11,7 +11,17 @@ ids = ",".join(str(t) for t in P[0]["ids"][:40])
 p = subprocess.Popen([ncx, "serve", "--model", pack, "--ctx", "4096"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                      stderr=subprocess.DEVNULL, text=True, bufsize=1)
 out = queue.Queue()
-threading.Thread(target=lambda: [out.put(l.rstrip("\n")) for l in p.stdout] or out.put(None), daemon=True).start()
+
+
+def _reader():
+    try:
+        for l in p.stdout:
+            out.put(l.rstrip("\n"))
+    finally:
+        out.put(None)
+
+
+threading.Thread(target=_reader, daemon=True).start()
 
 
 def send(s):

@@ -24,18 +24,8 @@
 #include <numeric>
 #include <utility>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
 #include <sys/mman.h>
 #include <unistd.h>
-#endif
 
 namespace strata::nemochonk {
 
@@ -52,13 +42,6 @@ void* alloc_page_locked_buffer(size_t bytes, size_t& out_alloc_sz, bool& out_loc
     if (bytes == 0u) return nullptr;
 
     const size_t aligned = static_cast<size_t>(align_up_u64(bytes, 4096ull));
-#if defined(_WIN32)
-    void* ptr = ::VirtualAlloc(nullptr, aligned, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!ptr) return nullptr;
-    out_alloc_sz = aligned;
-    out_locked = (::VirtualLock(ptr, aligned) != FALSE);
-    return ptr;
-#else
     void* ptr = ::mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (ptr == MAP_FAILED) {
         return nullptr;
@@ -66,22 +49,14 @@ void* alloc_page_locked_buffer(size_t bytes, size_t& out_alloc_sz, bool& out_loc
     out_alloc_sz = aligned;
     out_locked = (::mlock(ptr, aligned) == 0);
     return ptr;
-#endif
 }
 
 void free_page_locked_buffer(void* ptr, size_t alloc_sz, bool locked) noexcept {
     if (!ptr || alloc_sz == 0u) return;
-#if defined(_WIN32)
-    if (locked) {
-        (void) ::VirtualUnlock(ptr, alloc_sz);
-    }
-    (void) ::VirtualFree(ptr, 0u, MEM_RELEASE);
-#else
     if (locked) {
         (void) ::munlock(ptr, alloc_sz);
     }
     (void) ::munmap(ptr, alloc_sz);
-#endif
 }
 
 bool read_learned_profile_records(
@@ -454,7 +429,7 @@ bool AdaptiveExpertTierStore::init(
     // Hardware & KV budgeting
     uma_mode_ = is_uma_target(opts_.target_arch);
     dynamic_pool_active_ = is_dynamic_tier_pool_enabled(opts_);
-    vram_reserve_bytes_ = compute_vram_reserve_bytes(opts_.target_arch, opts_.is_windows_wddm);
+    vram_reserve_bytes_ = compute_vram_reserve_bytes(opts_.target_arch);
 
     const uint32_t dsa_layers = std::max<uint32_t>(1u, model_cfg_.n_dsa_layers);
     kv_bytes_per_token_ = static_cast<uint64_t>(dsa_layers) *

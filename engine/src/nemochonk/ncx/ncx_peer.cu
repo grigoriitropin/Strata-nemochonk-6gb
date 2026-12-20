@@ -546,7 +546,7 @@ void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bf
 
 void PeerExperts::run_local(int slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, const uint8_t* d_e8p0,
                             ExpertScratch& xs0, cudaStream_t st0) {
-    launch_expert_prep(d_lat0, T, xs0, st0);
+    xs0.z = d_lat0;
     set_expert_rows(T);
     launch_expert_pairs(d_tab0_ + (size_t)slot * n_exp_, d_ids0, nullptr, T * 10, 10, clamp, d_e8p0, xs0, st0);
 }

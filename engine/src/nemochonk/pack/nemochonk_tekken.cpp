@@ -1185,9 +1185,6 @@ TekkenTokenizer TekkenTokenizer::make_synthetic_tekken(uint32_t vocab_size) {
     set_sp(7u,  "[TOOL_RESULTS]");
     set_sp(8u,  "[/TOOL_RESULTS]");
     set_sp(9u,  "[TOOL_CALLS]");
-    set_sp(10u, "[IMG]");
-    set_sp(12u, "[IMG_BREAK]");
-    set_sp(13u, "[IMG_END]");
     set_sp(17u, "[SYSTEM_PROMPT]");
     set_sp(18u, "[/SYSTEM_PROMPT]");
     set_sp(20u, "[THINK]");
@@ -1398,9 +1395,6 @@ void TekkenTokenizer::resolve_special_ids_from_vocab() {
     special_.tool_results_open  = find_sp("[TOOL_RESULTS]", 7);
     special_.tool_results_close = find_sp("[/TOOL_RESULTS]", 8);
     special_.tool_calls         = find_sp("[TOOL_CALLS]", 9);
-    special_.img                = find_sp("[IMG]", 10);
-    special_.img_break          = find_sp("[IMG_BREAK]", 12);
-    special_.img_end            = find_sp("[IMG_END]", 13);
     special_.sys_open           = find_sp("[SYSTEM_PROMPT]", 17);
     special_.sys_close          = find_sp("[/SYSTEM_PROMPT]", 18);
     special_.think_open         = find_sp("[THINK]", find_sp("<think>", 20));

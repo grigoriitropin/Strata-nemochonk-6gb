@@ -6,8 +6,7 @@
 // `tools/nemochonk_pack_audit.py`):
 //   1. Self-contained SHA-256 NIST vector parity.
 //   2. `NemoChonkPackVerifier` full SHA-256 + fast metadata + Section-5 audit
-//      across `nemochonk_tiny.strata`, `nemochonk_multipart-01.strata`,
-//      `nemochonk_dmtp5_tiny.strata`, and a synthesized `VisionShard` (`profile=3`).
+//      across `nemochonk_tiny.strata` and `nemochonk_multipart-01.strata`.
 //   3. Fail-closed verification on non-Part-1 entrypoints, corrupted Section-5
 //      bytes, corrupted 16 KiB header alignment fields, unaligned file sizes,
 //      and corrupted multi-part `companion_sha256` bindings.
@@ -176,49 +175,6 @@ std::vector<uint8_t> make_raw_zstd_section0(const std::string& json_payload) {
     return out;
 }
 
-bool write_synthetic_vision_shard(const fs::path& out_path) {
-    // 16 KiB Section 1 containing one synthetic FP16/F32 vision tensor
-    std::vector<uint8_t> sec1(kPageAlignBytes, 0u);
-    for (size_t i = 0; i < 512u; ++i) {
-        sec1[i] = static_cast<uint8_t>((i * 17u + 3u) & 0xFFu);
-    }
-    const std::string manifest =
-        "{\"format\":\"strata/1.2\",\"arch\":\"nemochonk_vision_v31\",\"profile\":3,"
-        "\"vision_config\":{\"hidden_size\":1024,\"num_hidden_layers\":24},"
-        "\"trunk_tensors\":[{\"name\":\"vit.patch_embed.weight\",\"format\":\"BF16\","
-        "\"shape\":[16,16],\"offset\":0,\"bytes\":512}]}";
-    const std::vector<uint8_t> sec0 = make_raw_zstd_section0(manifest);
-
-    StrataFileHeaderV12 hdr{};
-    std::memcpy(hdr.magic, kStrataMagicV12, sizeof(kStrataMagicV12));
-    hdr.flags          = 1u;
-    hdr.profile        = 3u; // VisionShard
-    hdr.num_sections   = 6u;
-    hdr.tile_layout_id = 1u;
-
-    for (uint32_t s = 0u; s < 6u; ++s) {
-        hdr.sections[s].section_id = s;
-    }
-    hdr.sections[1].file_offset = kPageAlignBytes;
-    hdr.sections[1].byte_length = sec1.size();
-    hdr.sections[1].reserved    = sec1.size();
-    const auto sha1 = NemoChonkPackVerifier::sha256_bytes(sec1.data(), sec1.size());
-    std::memcpy(hdr.sections[1].sha256, sha1.data(), 32u);
-
-    hdr.sections[0].file_offset = kPageAlignBytes + sec1.size();
-    hdr.sections[0].byte_length = sec0.size();
-    hdr.sections[0].reserved    = sec0.size();
-    const auto sha0 = NemoChonkPackVerifier::sha256_bytes(sec0.data(), sec0.size());
-    std::memcpy(hdr.sections[0].sha256, sha0.data(), 32u);
-
-    std::vector<uint8_t> file_bytes;
-    file_bytes.resize(sizeof(StrataFileHeaderV12));
-    std::memcpy(file_bytes.data(), &hdr, sizeof(StrataFileHeaderV12));
-    file_bytes.insert(file_bytes.end(), sec1.begin(), sec1.end());
-    file_bytes.insert(file_bytes.end(), sec0.begin(), sec0.end());
-    return write_bin(out_path, file_bytes);
-}
-
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
@@ -271,9 +227,6 @@ void test_pack_verifier_and_corruptions(const fs::path& fdir, const fs::path& tm
     const fs::path tiny_p  = fdir / "nemochonk_tiny.strata";
     const fs::path mp1_p   = fdir / "nemochonk_multipart-01.strata";
     const fs::path mp2_p   = fdir / "nemochonk_multipart-02.strata";
-    const fs::path dmtp5_p = fdir / "nemochonk_dmtp5_tiny.strata";
-    const fs::path vis_p   = tmp_dir / "NemoChonk-Nano-95B-A7B-Vision.strata";
-    CHECK(write_synthetic_vision_shard(vis_p));
 
     // 1. Positive checks with full SHA-256 verification
     {
@@ -308,21 +261,30 @@ void test_pack_verifier_and_corruptions(const fs::path& fdir, const fs::path& tm
         CHECK(r.sha256_verified_all);
     }
 
+    // The metadata-only reader used by --gpu-plan has its own header checks.
+    // Change only the profile so a failure cannot be attributed to a broken payload.
     {
-        const PackAuditReport r = NemoChonkPackVerifier::verify_file(dmtp5_p.string(), true);
-        CHECK(r.ok);
-        CHECK(r.profile == 4u);
-        CHECK(r.arch == "nemochonk_dmtp5_v31");
-        CHECK(r.sha256_verified_all);
-        CHECK(r.codec_histogram.at("MXFP4") == 1u);
-    }
-
-    {
-        const PackAuditReport r = NemoChonkPackVerifier::verify_file(vis_p.string(), true);
-        CHECK(r.ok);
-        CHECK(r.profile == 3u);
-        CHECK(r.arch == "nemochonk_vision_v31");
-        CHECK(r.sha256_verified_all);
+        auto buf = read_bin(tiny_p);
+        StrataFileHeaderV12 hdr{};
+        CHECK(buf.size() >= sizeof(hdr));
+        std::memcpy(&hdr, buf.data(), sizeof(hdr));
+        for (const uint16_t profile : {0, 1, 3, 4}) {
+            hdr.profile = profile;
+            std::memcpy(buf.data(), &hdr, sizeof(hdr));
+            const fs::path file = tmp_dir / ("profile_" + std::to_string(profile) + ".strata");
+            CHECK(write_bin(file, buf));
+            const bool supported = profile == 0 || profile == 1;
+            NemoChonkPackReader reader;
+            std::string err;
+            CHECK(reader.open(file.string(), err, /*metadata_only=*/true) == supported);
+            const auto report = NemoChonkPackVerifier::verify_file(file.string(), false);
+            CHECK(report.ok == supported);
+            if (!supported) {
+                const auto reason = "Unsupported .strata profile=" + std::to_string(profile);
+                CHECK(err.find(reason) != std::string::npos);
+                CHECK(!report.errors.empty() && report.errors.front().find(reason) != std::string::npos);
+            }
+        }
     }
 
     // 2. Fail-closed on non-Part-1 entrypoint
@@ -391,35 +353,23 @@ void test_pack_verifier_and_corruptions(const fs::path& fdir, const fs::path& tm
         CHECK(r.errors[0].find("companion_sha256") != std::string::npos);
     }
 
-    std::puts("[PASS 2/5] NemoChonkPackVerifier passes all 4 profiles and fails-closed on all corruptions.");
+    std::puts("[PASS 2/5] NemoChonkPackVerifier passes all supported profiles and fails-closed on all corruptions.");
 }
 
 int run_cmd_capture(const std::string& cmd, std::string& out) {
     out.clear();
-#if defined(_WIN32)
-    FILE* pipe = _popen(cmd.c_str(), "r");
-#else
     FILE* pipe = popen(cmd.c_str(), "r");
-#endif
     if (!pipe) return -1;
     char buf[4096];
     while (std::fgets(buf, sizeof(buf), pipe) != nullptr) {
         out += buf;
     }
-#if defined(_WIN32)
-    return _pclose(pipe);
-#else
     int st = pclose(pipe);
     return WIFEXITED(st) ? WEXITSTATUS(st) : st;
-#endif
 }
 
 std::string find_python_exe() {
-#ifdef _WIN32
-    return "python";
-#else
     return "python3";
-#endif
 }
 
 void test_python_pack_audit_cli(const fs::path& repo_root, const fs::path& fdir, const fs::path& tmp_dir) {
@@ -432,7 +382,7 @@ void test_python_pack_audit_cli(const fs::path& repo_root, const fs::path& fdir,
         return run_cmd_capture(cmd, out);
     };
 
-    // 1. --file --verify-sha256 --json on tiny, multipart-01, dmtp5, and refusal on multipart-02
+    // 1. --file --verify-sha256 --json on tiny, multipart-01, and refusal on multipart-02
     std::string out;
     int rc = run_py("--file \"" + (fdir / "nemochonk_tiny.strata").string() + "\" --verify-sha256 --json", out);
     CHECK(rc == 0);
@@ -443,9 +393,6 @@ void test_python_pack_audit_cli(const fs::path& repo_root, const fs::path& fdir,
     rc = run_py("--file \"" + (fdir / "nemochonk_multipart-01.strata").string() + "\" --verify-sha256 --json", out);
     CHECK(rc == 0 && out.find("\"ok\": true") != std::string::npos);
 
-    rc = run_py("--file \"" + (fdir / "nemochonk_dmtp5_tiny.strata").string() + "\" --verify-sha256 --json", out);
-    CHECK(rc == 0 && out.find("\"ok\": true") != std::string::npos);
-
     rc = run_py("--file \"" + (fdir / "nemochonk_multipart-02.strata").string() + "\" --json", out);
     CHECK(rc != 0 && out.find("\"ok\": false") != std::string::npos);
 
@@ -454,13 +401,9 @@ void test_python_pack_audit_cli(const fs::path& repo_root, const fs::path& fdir,
     fs::create_directories(rel_dir);
     const fs::path ultra_p   = rel_dir / "NemoChonk-Nano-95B-A7B-Ultra.strata";
     const fs::path compact_p = rel_dir / "NemoChonk-Nano-95B-A7B-Compact.strata";
-    const fs::path dmtp5_p   = rel_dir / "NemoChonk-Nano-95B-A7B-DMTP5.strata";
-    const fs::path vision_p  = rel_dir / "NemoChonk-Nano-95B-A7B-Vision.strata";
 
     fs::copy_file(fdir / "nemochonk_tiny.strata", ultra_p, fs::copy_options::overwrite_existing);
     fs::copy_file(fdir / "nemochonk_tiny.strata", compact_p, fs::copy_options::overwrite_existing);
-    fs::copy_file(fdir / "nemochonk_dmtp5_tiny.strata", dmtp5_p, fs::copy_options::overwrite_existing);
-    CHECK(write_synthetic_vision_shard(vision_p));
 
     auto file_sha = [](const fs::path& p) {
         const auto b = read_bin(p);
@@ -468,9 +411,7 @@ void test_python_pack_audit_cli(const fs::path& repo_root, const fs::path& fdir,
     };
     std::ostringstream sums;
     sums << file_sha(ultra_p)   << "  NemoChonk-Nano-95B-A7B-Ultra.strata\n"
-         << file_sha(compact_p) << "  NemoChonk-Nano-95B-A7B-Compact.strata\n"
-         << file_sha(dmtp5_p)   << "  NemoChonk-Nano-95B-A7B-DMTP5.strata\n"
-         << file_sha(vision_p)  << "  NemoChonk-Nano-95B-A7B-Vision.strata\n";
+         << file_sha(compact_p) << "  NemoChonk-Nano-95B-A7B-Compact.strata\n";
     CHECK(write_text(rel_dir / "SHA256SUMS.txt", sums.str()));
 
     CHECK(write_text(
@@ -760,6 +701,7 @@ void test_cmake_and_forbidden_guards(const fs::path& repo_root) {
     const std::string root_cm = read_text(repo_root / "engine/CMakeLists.txt");
     CHECK(!root_cm.empty());
     CHECK(root_cm.find("option(STRATA_BUILD_NEMOCHONK") != std::string::npos);
+    CHECK(root_cm.find("enable_testing()") != std::string::npos);
     CHECK(root_cm.find("add_subdirectory(src/nemochonk nemochonk)") != std::string::npos);
 
     // 2. Scan every file under engine/include/strata/nemochonk, engine/src/nemochonk/pack,

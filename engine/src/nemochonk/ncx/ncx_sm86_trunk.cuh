@@ -1,14 +1,14 @@
 // ncx_sm86_trunk.cuh - trunk GEMV for 1..8 rows with dp4a for the Ampere class (nc-sm86 lane). Included by ncx_kernels.cu after k_gemv_q8f.
 //
-// The float GEMVs (k_gemv_q8f for one row, xprep + k_gemv_q8 for a verify window of 2..8 rows) convert every int8 weight to float
-// (quarter-rate I2F on Ampere) and one row costs one FMA per weight per row, so a 4-row verify window is ALU bound (3090: g_in 6.5 ms per
-// window against 2.5 ms for one row). This kernel
+// The float GEMVs (k_gemv_q8f for one row, xprep + k_gemv_q8 for a batch of 2..8 rows) convert every int8 weight to float
+// (quarter-rate I2F on Ampere) and one row costs one FMA per weight per row, so a 4-row batch is ALU bound (3090: g_in 6.5 ms per
+// batch against 2.5 ms for one row). This kernel
 //   * issues all weight loads of the row first, then prepares the activation rows (bf16 -> [relu^2] -> FWHT128 -> 16-bit quantisation
 //     into two int8 planes per 128 block) in shared memory, so the load latency hides the prologue;
 //   * dots every weight word with dp4a against each row's two planes (8 dp4a per 16 weights per row, hi * 256 + lo), one int->float
 //     convert per 16 weights per row;
 //   * is the same code for every row count (MT is only the number of rows a block carries), so a row gives the same bits in a plain
-//     step and in a verify window (nc-fastmtp's row-invariance), and ~1e-4 relative to the float kernel.
+//     step and in a batch (row-invariance), and ~1e-4 relative to the float kernel.
 //
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
 #pragma once
@@ -112,7 +112,7 @@ static void launch_dm_k(const int8_t* q, const float* sc, const __nv_bfloat16* x
 }
 // ---- sp-trunk: the same arithmetic with the activation planes prepared ONCE per call (k_dm_prep) and read from global memory (L1/L2),
 // instead of every 8-row block quantising them again into 12-48 KiB of shared memory. No shared memory (full occupancy), one weight pass for up to
-// 8 rows (a verify window), and the per-row sums are the exact expressions of k_gemv_q8dm, so a row gives the same bits as before for every M.
+// 8 rows (a batch), and the per-row sums are the exact expressions of k_gemv_q8dm, so a row gives the same bits as before for every M.
 template <bool ACT>
 __global__ void __launch_bounds__(32) k_dm_prep(const __nv_bfloat16* __restrict__ x, int K, int fwht, float clamp_scale, int8_t* __restrict__ xh, int8_t* __restrict__ xl,
                                                  float* __restrict__ xsc) {

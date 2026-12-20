@@ -64,7 +64,6 @@ static_assert(sizeof(LearnedProfileRecordV31) == 20);
 // -----------------------------------------------------------------------------
 struct TierStoreOptions {
     TargetArchFamily   target_arch                      = TargetArchFamily::HostSimGpu;
-    bool               is_windows_wddm                  = false;
     bool               vram_budget_is_total_device_vram = false;
 
     uint64_t           vram_budget_bytes                = 0ull;

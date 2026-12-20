@@ -16,47 +16,20 @@
 #include <string>
 #endif
 
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-#include <intrin.h>
-#endif
 
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
 
 namespace strata::nemochonk {
 
 static inline void cpu_relax() noexcept {
-#if defined(__x86_64__) || defined(__i386__)
     __builtin_ia32_pause();
-#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-    _mm_pause();
-#elif defined(__aarch64__)
-    asm volatile("yield" ::: "memory");
-#endif
 }
 
 bool nc_cpu_has_avx2() noexcept {
 #if defined(NC_HAVE_AVX2_TU)
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-    int regs[4] = {0, 0, 0, 0};
-    __cpuid(regs, 0);
-    if (regs[0] < 7) return false;
-    __cpuid(regs, 1);
-    bool osxsave = (regs[2] & (1 << 27)) != 0;
-    bool avx     = (regs[2] & (1 << 28)) != 0;
-    bool f16c    = (regs[2] & (1 << 29)) != 0;
-    bool fma     = (regs[2] & (1 << 12)) != 0;
-    if (!osxsave || !avx || !f16c || !fma) return false;
-    unsigned long long xcr0 = _xgetbv(0);
-    if ((xcr0 & 0x6ULL) != 0x6ULL) return false;
-    __cpuidex(regs, 7, 0);
-    return (regs[1] & (1 << 5)) != 0;
-#elif defined(__GNUC__) || defined(__clang__)
     return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
-#else
-    return false;
-#endif
 #else
     return false;
 #endif
@@ -64,7 +37,7 @@ bool nc_cpu_has_avx2() noexcept {
 
 const char* active_mxfp4_cpu_isa() noexcept {
     if (nc_cpu_has_avx2()) return "avx2-fma";
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__)
     return "neon";
 #else
     return "scalar";
@@ -108,7 +81,7 @@ static constexpr float kE2M1Lut[16] = {
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
 };
 
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__)
 static float mxfp4_dot_f32_neon(const uint8_t* packed_row, const uint8_t* scale_row,
                                 const float* x, int K) noexcept {
     static constexpr int8_t kLut2x[16] = {
@@ -171,7 +144,7 @@ float mxfp4_dot_f32_avx2(const uint8_t* packed_row, const uint8_t* scale_row,
         return nc_mxfp4_dot_f32_avx2_impl(packed_row, scale_row, x, K);
     }
 #endif
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__)
     return mxfp4_dot_f32_neon(packed_row, scale_row, x, K);
 #else
     return mxfp4_dot_f32_scalar(packed_row, scale_row, x, K);
@@ -542,13 +515,6 @@ void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
     }
 #endif
     kquant_row_multi_tok_scalar(qt, row, act_ptrs, cnt, K, out_m);
-}
-
-float nc_kquant_dot_q8_1_cpu(NcQuantType qt, const uint8_t* row, const NcCpuActQ8_1* act, int K) noexcept {
-    const NcCpuActQ8_1* ptrs[1] = { act };
-    float out = 0.0f;
-    nc_kquant_row_multi_tok_cpu(qt, row, ptrs, 1, K, &out);
-    return out;
 }
 
 #if defined(__linux__)

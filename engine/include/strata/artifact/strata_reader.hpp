@@ -1,12 +1,8 @@
-// include/strata/artifact/strata_reader.hpp - Native .strata v1.0 container reader (docs/FORMAT-SPEC.md §2)
+// include/strata/artifact/strata_reader.hpp - .strata header-frame types and constants (docs/FORMAT-SPEC.md §2)
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <string>
-#include <vector>
 
 namespace strata::artifact {
 
@@ -25,7 +21,6 @@ enum class StrataProfile : uint16_t {
     Tiered      = 0,
     Unified     = 1,
     EngramShard = 2,
-    VisionShard = 3,
 };
 
 #pragma pack(push, 1)
@@ -63,46 +58,6 @@ struct StrataHeader {
     uint16_t tile_layout_id = 0;                              // 16 KiB layout only: the u16 at 0x10, recorded, not interpreted
     StrataSectionEntry sections[STRATA_NUM_SECTIONS]{};
     uint8_t engram_shard_sha256[32]{};
-};
-
-class StrataFileReader {
-public:
-    StrataFileReader() = default;
-    ~StrataFileReader() { close(); }
-    StrataFileReader(const StrataFileReader&) = delete;
-    StrataFileReader& operator=(const StrataFileReader&) = delete;
-
-    bool open(const std::string& path, std::string& err);
-    void close();
-    bool is_open() const noexcept { return fp_ != nullptr; }
-
-    const StrataHeader& header() const noexcept { return hdr_; }
-    uint8_t format_minor() const noexcept { return static_cast<uint8_t>(hdr_.flags & 0xFFu); }
-    const std::string& manifest_json() const noexcept { return manifest_json_; }
-    const std::vector<StrataExpertEntry>& expert_directory() const noexcept { return experts_; }
-    const std::vector<uint16_t>& vram_load_order() const noexcept { return vram_load_order_; }
-
-    // A top-level string / unsigned number of the manifest ("arch", "num_physical_layers"); false when absent or of another kind.
-    bool manifest_top_string(const char* key, std::string& out) const;
-    bool manifest_top_uint(const char* key, uint64_t& out) const;
-    // The Inkling Vision shard: header profile VisionShard, or a manifest whose top-level arch is inkling2_vision (a file whose
-    // header carries another profile value still says what it is in its manifest).
-    bool is_vision_shard() const;
-    uint64_t file_size() const noexcept { return file_size_; }
-
-    bool read_section(uint32_t section_id, std::vector<uint8_t>& out, std::string& err) const;
-    bool read_at(uint64_t abs_offset, void* dst, size_t bytes, std::string& err) const;
-
-    // Convenience: read one expert body from Section 4 by [moe_layer * n_experts + rank]
-    bool read_expert_body(size_t dir_index, std::vector<uint8_t>& out, std::string& err) const;
-
-private:
-    std::FILE* fp_ = nullptr;
-    uint64_t file_size_ = 0;
-    StrataHeader hdr_{};
-    std::string manifest_json_;
-    std::vector<StrataExpertEntry> experts_;
-    std::vector<uint16_t> vram_load_order_;
 };
 
 }  // namespace strata::artifact

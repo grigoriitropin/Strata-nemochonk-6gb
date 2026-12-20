@@ -58,7 +58,7 @@ __device__ __forceinline__ bool ncx_bw_ok(const ExpDesc& d) {
 __device__ __forceinline__ float act_relu2(float x, float clamp_scale) {
     const float c = clamp_scale * tanhf(x / clamp_scale);
     const float r = c > 0.f ? c : 0.f;
-    return __fmul_rn(r, r);  // nc-fastmtp: never contracted into the transform's first add (fma(r, r, x)), so fused and unfused paths round alike
+    return __fmul_rn(r, r);  // never contracted into the transform's first add (fma(r, r, x)), so fused and unfused paths round alike
 }
 
 template <typename OutT> __device__ __forceinline__ OutT cvt_out(float v);
@@ -95,34 +95,8 @@ void launch_decode_f32(int code, const uint8_t* src, int rows, int cols, bool fw
 }
 
 // ------------------------------------------------------------------------------------------------
-__global__ void k_gather_embed(const __nv_bfloat16* __restrict__ table, const int* __restrict__ ids, int T, int H,
-                               __nv_bfloat16* __restrict__ out) {
-    const int t = blockIdx.x;
-    const __nv_bfloat16* row = table + (size_t)ids[t] * H;
-    for (int h = threadIdx.x; h < H; h += blockDim.x) out[(size_t)t * H + h] = row[h];
-}
-void launch_gather_embed(const __nv_bfloat16* table, const int* d_ids, int T, int H, __nv_bfloat16* out, cudaStream_t st) {
-    k_gather_embed<<<T, 256, 0, st>>>(table, d_ids, T, H, out);
-}
-
-// ------------------------------------------------------------------------------------------------
 // Routed experts. z [T,768] bf16 (the latent), ids [T*10], wts [T*10].
 // ------------------------------------------------------------------------------------------------
-// zp = plain float copy, zh = FWHT128 of z (per 128 block); block per token, 128 threads
-__global__ void k_latent_prep(const __nv_bfloat16* __restrict__ z, int L, float* __restrict__ zp, float* __restrict__ zh) {
-    __shared__ float s[128];
-    const int t = blockIdx.x, tid = threadIdx.x;
-    for (int cb = 0; cb < L; cb += 128) {
-        const float v = __bfloat162float(z[(size_t)t * L + cb + tid]);
-        zp[(size_t)t * L + cb + tid] = v;
-        s[tid] = v;
-        __syncthreads();
-        fwht128_smem(s, tid);
-        zh[(size_t)t * L + cb + tid] = s[tid];
-        __syncthreads();
-    }
-}
-
 // W1: h[p][r] = dot(row r of w1 (4096 x 768), x), one warp per row; grid (4096/8, P)
 template <int NCX_W1R>
 __global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
@@ -445,11 +419,9 @@ void set_bw_experts(bool on) {
     g_bw_x2 = std::getenv("NCX_BW_X2") ? std::atoi(std::getenv("NCX_BW_X2")) : 1;
 #endif
 }
+bool bw_experts_enabled() { return g_bw_on != 0; }
 void set_expert_rows(int t) { g_cur_T = t; }
 void set_expert_shapes(int w1r, int w2p, int int8) { g_w1r = w1r; g_w2p = w2p; g_expert_int8 = int8; }
-void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
-    sc.z = z;  // the latent transform now happens inside the w1 kernel (no separate launch)
-}
 // run the pairs in d_pairs[0..np) (or all T*K10 pairs when d_pairs == nullptr); tab is indexed by expert id
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st) {
@@ -503,7 +475,7 @@ void launch_routed_experts(const ExpDesc* tab, const int* d_ids, const float* d_
                            int K10, float clamp_scale, const uint8_t* e8p, ExpertScratch& sc, __nv_bfloat16* z_out,
                            cudaStream_t st) {
     g_cur_T = T;
-    launch_expert_prep(z, T, sc, st);
+    sc.z = z;
     launch_expert_pairs(tab, d_ids, nullptr, T * K10, K10, clamp_scale, e8p, sc, st);
     launch_expert_combine(sc.y, d_wts, T, K10, z_out, st);
 }
@@ -543,8 +515,8 @@ __global__ void k_xprep(const __nv_bfloat16* __restrict__ x, int K, int fwht, fl
 void launch_xprep(const __nv_bfloat16* x, int M, int K, bool fwht, float* xh, cudaStream_t st) {
     k_xprep<<<dim3(K / 128, M), 128, 0, st>>>(x, K, fwht ? 1 : 0, xh);
 }
-// nc-fastmtp: the same with the clamped relu^2 applied in float before the transform, exactly as the fused single-row GEMV (k_gemv_q8f<ACT>) does,
-// so a row of a window gives the bits it gives alone (the bf16 round trip of nc_clamped_relu2_inplace made them differ).
+// The same with the clamped relu^2 applied in float before the transform, exactly as the fused single-row GEMV (k_gemv_q8f<ACT>) does,
+// so a row of a batch gives the bits it gives alone (the bf16 round trip of nc_clamped_relu2_inplace made them differ).
 __global__ void k_xprep_act(const __nv_bfloat16* __restrict__ x, int K, int fwht, float cs, float* __restrict__ xh) {
     __shared__ float s[128];
     const int m = blockIdx.y, cb = blockIdx.x * 128, tid = threadIdx.x;
@@ -561,8 +533,8 @@ void launch_xprep_act(const __nv_bfloat16* x, int M, int K, bool fwht, float cs,
     k_xprep_act<<<dim3(K / 128, M), 128, 0, st>>>(x, K, fwht ? 1 : 0, cs, xh);
 }
 
-// nc-fastmtp: RW weight rows per warp. A window's rows share every weight load AND every activation load across the RW rows, so the L1 traffic of
-// the activations (the cost of an extra window row: 64 B of x per row per 16 weights) drops RW times. Each (row, m) keeps the exact arithmetic of the
+// RW weight rows per warp. A batch's rows share every weight load AND every activation load across the RW rows, so the L1 traffic of
+// the activations (the cost of an extra batch row: 64 B of x per row per 16 weights) drops RW times. Each (row, m) keeps the exact arithmetic of the
 // one-row kernel (same chunk order, same fmaf chain, same shuffle tree): the bits do not change.
 template <int MT, int KT, int RW, typename OutT>
 __global__ void k_gemv_q8(const int8_t* __restrict__ q, const float* __restrict__ sc, const float* __restrict__ xh, int M, int N,
@@ -661,6 +633,81 @@ void launch_gemv_q8_bf16(const int8_t* q, const float* sc, const float* xh, int 
 }
 void launch_gemv_q8_f32(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, float* y, cudaStream_t st) {
     gemv_dispatch<float>(q, sc, xh, M, N, K, y, st);
+}
+
+// Packed S5_K / S6_K trunk GEMV: one warp per output row, 32 lanes cover one 256-weight superblock (8 weights per lane).
+// The superblock header stays as stored (2-byte FP16 D + four uint8 group scales), so the packed bytes are read directly
+// from VRAM without expanding the weights or scales. Activation rows are already transformed/prepared by launch_xprep.
+__device__ __forceinline__ uint32_t packed_u32_le(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+template <int CODE, typename OutT>
+__global__ void k_gemv_packed(const uint8_t* __restrict__ raw, const float* __restrict__ xh, int M, int N, int K, OutT* __restrict__ y) {
+    constexpr int SB = (CODE == DC_S5) ? 166 : 198;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + warp;
+    if (row >= N) return;
+    const int nsb = K >> 8;
+    const uint8_t* rp = raw + (size_t)row * (size_t)nsb * SB;
+    float acc[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) acc[m] = 0.f;
+    for (int sbi = 0; sbi < nsb; ++sbi) {
+        const uint8_t* sb = rp + (size_t)sbi * SB;
+        const float D = ld_half_le(sb);
+        const float eff = D * ((float)sb[2 + (lane >> 3)] * (1.0f / 255.0f));
+        const uint32_t lo = packed_u32_le(sb + 6 + 4 * lane);
+        float w[8];
+        if constexpr (CODE == DC_S5) {
+            const uint32_t hi = (uint32_t)sb[134 + lane];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int q = (int)((lo >> (4 * k)) & 0xFu) | (int)(((hi >> k) & 1u) << 4);
+                w[k] = (float)q - 15.5f;
+            }
+        } else {
+            const uint32_t hi = (uint32_t)sb[134 + 2 * lane] | ((uint32_t)sb[135 + 2 * lane] << 8);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int q = (int)((lo >> (4 * k)) & 0xFu) | (int)(((hi >> (2 * k)) & 3u) << 4);
+                w[k] = (float)q - 31.5f;
+            }
+        }
+        const size_t base = (size_t)sbi * 256 + (size_t)lane * 8;
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < M) {
+                const float4* xp = reinterpret_cast<const float4*>(xh + (size_t)m * K + base);
+                const float4 x0 = xp[0], x1 = xp[1];
+                float s = 0.f;
+                s = fmaf(w[0], x0.x, s); s = fmaf(w[1], x0.y, s); s = fmaf(w[2], x0.z, s); s = fmaf(w[3], x0.w, s);
+                s = fmaf(w[4], x1.x, s); s = fmaf(w[5], x1.y, s); s = fmaf(w[6], x1.z, s); s = fmaf(w[7], x1.w, s);
+                acc[m] = fmaf(eff, s, acc[m]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m < M) {
+            float a = acc[m];
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+            if (lane == 0) y[(size_t)m * N + row] = cvt_out<OutT>(a);
+        }
+    }
+}
+template <typename OutT>
+static void gemv_packed_dispatch(int code, const uint8_t* raw, const float* xh, int M, int N, int K, OutT* y, cudaStream_t st) {
+    const dim3 grid((N + 7) / 8);
+    if (code == DC_S5) k_gemv_packed<DC_S5, OutT><<<grid, 256, 0, st>>>(raw, xh, M, N, K, y);
+    else if (code == DC_S6) k_gemv_packed<DC_S6, OutT><<<grid, 256, 0, st>>>(raw, xh, M, N, K, y);
+    else { std::fprintf(stderr, "gemv_packed: unsupported codec %d\n", code); std::abort(); }
+}
+void launch_gemv_packed_bf16(int code, const uint8_t* raw, const float* xh, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st) {
+    gemv_packed_dispatch<__nv_bfloat16>(code, raw, xh, M, N, K, y, st);
+}
+void launch_gemv_packed_f32(int code, const uint8_t* raw, const float* xh, int M, int N, int K, float* y, cudaStream_t st) {
+    gemv_packed_dispatch<float>(code, raw, xh, M, N, K, y, st);
 }
 
 // Fused single-token GEMV: the block first turns x (bf16) into float in smem - optionally through the clamped relu^2 and the
@@ -946,58 +993,6 @@ void launch_stream_slabs(const ExpDesc* tab, const int* ids, int np, const uint3
     k_stream_slabs<<<dim3(blocks_x, np), 256, 0, st>>>(tab, ids, np, nbytes, sink);
 }
 
-// Draft head helper: per row of n floats -> top-8 positions + values (descending) and the softmax maximum 1 / sum(exp(x - max)).
-// One block of 256 threads per row; 8 block-wide argmax rounds that skip the already chosen positions.
-__global__ void k_top8_softmax(const float* __restrict__ lg, int n, int* __restrict__ top_pos, float* __restrict__ top_val, float* __restrict__ pmax) {
-    __shared__ float sv[8];
-    __shared__ int si[8];
-    __shared__ int chosen[8];
-    __shared__ float red[256];
-    __shared__ int redi[256];
-    const float* row = lg + (size_t)blockIdx.x * n;
-    const int tid = threadIdx.x;
-    for (int r = 0; r < 8; ++r) {
-        float bv = -3.0e38f;
-        int bi = -1;
-        for (int i = tid; i < n; i += 256) {
-            bool skip = false;
-            for (int c = 0; c < r; ++c) skip |= (chosen[c] == i);
-            const float v = row[i];
-            if (!skip && v > bv) { bv = v; bi = i; }
-        }
-        red[tid] = bv;
-        redi[tid] = bi;
-        __syncthreads();
-        for (int s = 128; s > 0; s >>= 1) {
-            if (tid < s) {
-                const float ov = red[tid + s];
-                const int oi = redi[tid + s];
-                if (ov > red[tid] || (ov == red[tid] && oi >= 0 && (redi[tid] < 0 || oi < redi[tid]))) { red[tid] = ov; redi[tid] = oi; }
-            }
-            __syncthreads();
-        }
-        if (tid == 0) { chosen[r] = redi[0]; sv[r] = red[0]; si[r] = redi[0]; }
-        __syncthreads();
-    }
-    const float mx = sv[0];
-    float se = 0.f;
-    for (int i = tid; i < n; i += 256) se += __expf(row[i] - mx);
-    red[tid] = se;
-    __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s) red[tid] += red[tid + s];
-        __syncthreads();
-    }
-    if (tid == 0) pmax[blockIdx.x] = 1.0f / red[0];
-    if (tid < 8) {
-        top_pos[blockIdx.x * 8 + tid] = si[tid];
-        top_val[blockIdx.x * 8 + tid] = sv[tid];
-    }
-}
-void launch_top8_softmax(const float* lg, int rows, int n, int* top_pos, float* top_val, float* pmax, cudaStream_t st) {
-    k_top8_softmax<<<rows, 256, 0, st>>>(lg, n, top_pos, top_val, pmax);
-}
-
 // q8 -> BF16 [N,K] (with the inverse FWHT128 over the columns), block per row
 __global__ void k_dequant_q8(const int8_t* __restrict__ q, const float* __restrict__ sc, int K, int fwht, __nv_bfloat16* __restrict__ out) {
     __shared__ float s[128];
@@ -1019,8 +1014,8 @@ void launch_dequant_q8(const int8_t* q, const float* sc, int N, int K, bool fwht
     k_dequant_q8<<<N, 128, 0, st>>>(q, sc, K, fwht ? 1 : 0, out);
 }
 
-// nc-fastmtp: the indexer's top-k rows come out of k_dsa_radix_topk / k_dsa_emit11 in the order threads won an atomicAdd, so the
-// attention summed the chosen keys in a different order from run to run (and from a window to a single row). Sort every row ascending
+// The indexer's top-k rows come out of k_dsa_radix_topk / k_dsa_emit11 in the order threads won an atomicAdd, so the
+// attention summed the chosen keys in a different order from run to run (and from a batch to a single row). Sort every row ascending
 // (the set is exact; invalid -1 entries go last) so the bits depend only on the data. One block per row, n <= 2048.
 __global__ void k_sort_topk_rows(int32_t* __restrict__ rows, int topk) {
     __shared__ int32_t s[2048];
@@ -1055,9 +1050,9 @@ __device__ __forceinline__ uint32_t ncx_ord_u32(float f) {
     const uint32_t u = __float_as_uint(f);
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
-// nc-fastmtp: deterministic exact top-k of the indexer scores, one block per row, rows up to 8192 keys.
+// Deterministic exact top-k of the indexer scores, one block per row, rows up to 8192 keys.
 // The indexer score is sum_h w_h relu(dot_h), so many positions score exactly 0 and tie at the k-th place; the library selection
-// kept whichever tied positions won an atomicAdd, so a row's keys changed from run to run and between a window and a single row.
+// kept whichever tied positions won an atomicAdd, so a row's keys changed from run to run and between a batch and a single row.
 // Here: the same 4-pass radix search finds the threshold key and how many keys equal to it are needed, then ONE ordered pass emits
 // the keys above the threshold and the FIRST needed tied keys by position, ascending. The output is sorted and tie-stable.
 __global__ void k_topk_det(const float* __restrict__ scores, int stride, int32_t* __restrict__ topk_out, int pos_start, int topk) {

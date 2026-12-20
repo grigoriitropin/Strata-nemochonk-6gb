@@ -13,7 +13,7 @@
 //     q    == 16 * q_hi4 + 7.5f + q_lo_c,     |q_lo_c| <= 7.5f
 //     UB_1(v) = 7.5f * sum_g eff_{v,g} * ||h_g||_1
 //
-//   Mode 2 (6b + 2b, LiteTree / C2..C8 wide verify windows, <= 3 CTAs/SM):
+//   Mode 2 (6b + 2b, C2..C8 multi-row batches, <= 3 CTAs/SM):
 //     q_hi6 = 4 * q_hi4 + q_mid2 == (q >> 2) in [-32..+31]
 //     q_lo2_c = float(q_lo2) - 1.5f
 //     q    == 4 * q_hi6 + 1.5f + q_lo2_c,     |q_lo2_c| <= 1.5f (5x tighter UB!)
@@ -205,7 +205,7 @@ STRATA_NC_HD float s8k_row_exact_dot_fp32(
 // 2. Progressive Bit-Plane LM Head Types & Certification Structures
 // -----------------------------------------------------------------------------
 enum class BitplaneMode : uint8_t {
-    Auto       = 0, // Mode1_4b4b for M == 1; Mode2_6b2b for M >= 2 (LiteTree / C2..C8)
+    Auto       = 0, // Mode1_4b4b for M == 1; Mode2_6b2b for M >= 2 (C2..C8)
     Mode1_4b4b = 1, // Split 4-bit + 4-bit Hi/Lo (384 MiB Pass 1 @ 262K x 3072)
     Mode2_6b2b = 2, // Exact 6-bit + 2-bit Short-List (5x tighter UB, <= 3 CTAs/SM)
 };
@@ -303,7 +303,7 @@ public:
         BitplaneMode          mode = BitplaneMode::Mode1_4b4b
     ) const;
 
-    // Multi-row batch / LiteTree window evaluation (`C2..C8` / `BS=8` verify):
+    // Multi-row batch evaluation (`C2..C8` / `BS=8`):
     // `BitplaneMode::Auto` selects `Mode1_4b4b` for `batch_rows == 1` and `Mode2_6b2b` for `batch_rows >= 2`.
     BitplaneEvalStats evaluate_batch_min_p(
         const float* h_batch,                        // [batch_rows, hidden_dim]
@@ -316,8 +316,8 @@ public:
         uint32_t     sm_count = 0u
     ) const;
 
-    // Row gather helper used by `DynamicDraftScreeningHead` / `DMTP-5` to extract an exact
-    // dequantized `FP32` vocabulary row `[hidden_dim]` from `output.weight` on the fly.
+    // Row gather helper: extracts an exact dequantized `FP32` vocabulary row
+    // `[hidden_dim]` from `output.weight` on the fly.
     bool extract_exact_vocab_row_fp32(uint32_t token_id, float* dst_row) const noexcept;
 
     // Optional hardware stream binding (`cudaStream_t` / `hipStream_t` passed opaquely)

@@ -14,12 +14,9 @@
 #include <thread>
 #include <vector>
 
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #define NCX_CPU_PAUSE() _mm_pause()
-#if defined(_MSC_VER)
-#include <intrin.h>
-#endif
 #else
 #define NCX_CPU_PAUSE() std::this_thread::yield()
 #endif
@@ -149,23 +146,6 @@ constexpr int P2_BLK = 16;                 // W2 rows per item
 constexpr int P2_ITEMS = W2_ROWS / P2_BLK;  // 48
 
 bool cpu_has(const char* what) {
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-    // MSVC and clang-cl: cpuid + xgetbv (no __builtin_cpu_supports runtime there)
-    int r1[4], r7[4];
-    __cpuid(r1, 1);
-    __cpuidex(r7, 7, 0);
-    const bool osxsave = (r1[2] >> 27) & 1;
-    if (!osxsave) return false;
-    const unsigned long long xcr0 = _xgetbv(0);
-    const bool ymm = (xcr0 & 6) == 6, zmm = (xcr0 & 0xE6) == 0xE6;
-    const bool avx2 = ymm && ((r7[1] >> 5) & 1) && ((r1[2] >> 12) & 1) && ((r1[2] >> 29) & 1);
-    if (!std::strcmp(what, "avx2")) return avx2;
-    if (!std::strcmp(what, "avx512"))  // F, BW, VL, DQ + BMI2 (pext)
-        return avx2 && zmm && ((r7[1] >> 16) & 1) && ((r7[1] >> 30) & 1) && ((r7[1] >> 31) & 1) && ((r7[1] >> 17) & 1) &&
-               ((r7[1] >> 8) & 1);
-    if (!std::strcmp(what, "avx512vnni")) return cpu_has("avx512") && ((r7[2] >> 11) & 1) && ((r7[2] >> 1) & 1);
-    return false;
-#elif defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
     __builtin_cpu_init();
     if (!std::strcmp(what, "avx2")) return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
     if (!std::strcmp(what, "avx512"))
@@ -175,10 +155,6 @@ bool cpu_has(const char* what) {
     if (!std::strcmp(what, "avx512vnni"))
         return cpu_has("avx512") && __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("avx512vbmi");
     return false;
-#else
-    (void)what;
-    return false;
-#endif
 }
 }  // namespace
 

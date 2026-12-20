@@ -8,20 +8,10 @@
 #include <cstdlib>
 #include <cstring>
 
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#endif
 
 #include "zstd.h"
 
@@ -176,27 +166,6 @@ static uint64_t rd64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); retu
 static uint32_t rd32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 static uint16_t rd16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
 
-#if defined(_WIN32)
-// Windows: ReadFile with an explicit offset (OVERLAPPED on a synchronous handle), VirtualAlloc for the anonymous Section 1 buffer,
-// CreateFileMapping / MapViewOfFile for the read-only view of the pack.
-bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
-    uint8_t* d = (uint8_t*)dst;
-    while (n > 0) {
-        const DWORD want = (DWORD)std::min<uint64_t>(n, 1ull << 30);
-        OVERLAPPED ov = {};
-        ov.Offset = (DWORD)(off & 0xFFFFFFFFull);
-        ov.OffsetHigh = (DWORD)(off >> 32);
-        DWORD got = 0;
-        if (!::ReadFile((HANDLE)win_file, d, want, &got, &ov) || got == 0) return false;
-        d += got;
-        off += got;
-        n -= got;
-    }
-    return true;
-}
-static void* anon_alloc(uint64_t n) { return ::VirtualAlloc(nullptr, (SIZE_T)n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); }
-static void anon_free(void* p, uint64_t) { if (p) ::VirtualFree(p, 0, MEM_RELEASE); }
-#else
 static void* anon_alloc(uint64_t n) {
     void* m = mmap(nullptr, (size_t)n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return m == MAP_FAILED ? nullptr : m;
@@ -213,7 +182,6 @@ bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
     }
     return true;
 }
-#endif
 
 bool Pack::read_sec1(std::string& err, int threads) {
     if (sec1buf) return true;
@@ -245,39 +213,15 @@ void Pack::release_sec1() {
 
 void Pack::close() {
     release_sec1();
-#if defined(_WIN32)
-    if (map) ::UnmapViewOfFile(map);
-    map = nullptr;
-    if (win_map) ::CloseHandle((HANDLE)win_map);
-    win_map = nullptr;
-    if (win_file) ::CloseHandle((HANDLE)win_file);
-    win_file = nullptr;
-#else
     if (map) munmap((void*)map, size);
     map = nullptr;
     if (fd >= 0) ::close(fd);
     fd = -1;
-#endif
 }
 
 bool Pack::open(const std::string& p, std::string& err) {
     close();
     path = p;
-#if defined(_WIN32)
-    HANDLE hf = ::CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (hf == INVALID_HANDLE_VALUE) { err = "cannot open " + p; return false; }
-    win_file = hf;
-    LARGE_INTEGER li;
-    if (!::GetFileSizeEx(hf, &li)) { err = "stat failed"; return false; }
-    size = (uint64_t)li.QuadPart;
-    HANDLE hm = ::CreateFileMappingA(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    if (hm == nullptr) { err = "CreateFileMapping failed"; return false; }
-    win_map = hm;
-    void* m = ::MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
-    if (m == nullptr) { err = "MapViewOfFile failed"; return false; }
-    map = (const uint8_t*)m;
-#else
     fd = ::open(p.c_str(), O_RDONLY);
     if (fd < 0) { err = "cannot open " + p; return false; }
     struct stat st;
@@ -287,9 +231,12 @@ bool Pack::open(const std::string& p, std::string& err) {
     if (m == MAP_FAILED) { err = "mmap failed"; return false; }
     map = (const uint8_t*)m;
     posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-#endif
     if (size < 16384 || std::memcmp(map, "STRATA\0\1", 8) != 0) { err = "not a .strata file"; return false; }
     profile = rd16(map + 12);
+    if (profile != 0 && profile != 1) {
+        err = "unsupported .strata profile=" + std::to_string(profile) + " (expected 0=TieredCore, 1=UnifiedCore)";
+        return false;
+    }
     const int nsec = rd16(map + 14);
     if (nsec != 6 || rd64(map + 0x10) >= 4096) { err = "unexpected section table (nsec=" + std::to_string(nsec) + ")"; return false; }
     for (int i = 0; i < 6; ++i) {
@@ -316,8 +263,7 @@ bool Pack::open(const std::string& p, std::string& err) {
     if (const Json* a = manifest.get("all_megatron_layer_ids")) for (auto& v : a->arr) layer_ids.push_back((int)v.i64());
     if (const Json* a = manifest.get("moe_layer_ids")) for (auto& v : a->arr) moe_ids.push_back((int)v.i64());
     if (const Json* a = manifest.get("num_experts_per_layer")) n_experts = (int)a->i64();
-    else if (const Json* a2 = manifest.get("num_experts")) n_experts = (int)a2->i64();  // DMTP5 pack
-    if (moe_ids.empty() && n_experts > 0 && sec_len[3] > 0) moe_ids.push_back(0);  // single MTP MoE block
+    else if (const Json* a2 = manifest.get("num_experts")) n_experts = (int)a2->i64();
     // Section 1 trunk tensors
     if (const Json* tt = manifest.get("trunk_tensors")) {
         for (auto& j : tt->arr) {
@@ -358,7 +304,7 @@ bool Pack::open(const std::string& p, std::string& err) {
     }
     // nc-vast: the routing prior used for the residency order is the Section 2 blob `strp_prior_f32` (float32 [moe layers x experts],
     // listed in the manifest's section2_preknowing / section2_layout / section2_tensors); Section 3 bytes 0x18..0x1F are byte lengths,
-    // not a probability. A bare float32[experts] Section 2 is the DMTP5 pack's prior.
+    // not a probability.
     if (!experts.empty() && sec_len[2] > 0) {
         const uint64_t need = (uint64_t)experts.size() * 4;
         const Json* s2 = manifest.get("section2_preknowing");

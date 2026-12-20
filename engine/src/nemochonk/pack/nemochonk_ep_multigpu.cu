@@ -34,18 +34,8 @@
 #include <utility>
 #include <vector>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
 #include <sys/mman.h>
 #include <unistd.h>
-#endif
 
 #if !defined(NEMOCHONK_SIM_GPU) && (defined(__CUDACC__) || defined(__HIPCC__))
 #define STRATA_NC_EP_GPU 1
@@ -98,15 +88,6 @@ void* alloc_ep_pinned_buffer(
 #endif
 
     const size_t aligned = static_cast<size_t>(align_up_u64(bytes, 4096ull));
-#if defined(_WIN32)
-    void* ptr = ::VirtualAlloc(nullptr, aligned, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (ptr == nullptr) {
-        return nullptr;
-    }
-    out_alloc_sz = aligned;
-    out_locked   = (::VirtualLock(ptr, aligned) != FALSE);
-    return ptr;
-#else
     void* ptr = ::mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (ptr == MAP_FAILED) {
         return nullptr;
@@ -114,7 +95,6 @@ void* alloc_ep_pinned_buffer(
     out_alloc_sz = aligned;
     out_locked   = (::mlock(ptr, aligned) == 0);
     return ptr;
-#endif
 }
 
 void free_ep_pinned_buffer(
@@ -139,17 +119,10 @@ void free_ep_pinned_buffer(
     (void)cuda_alloc;
 #endif
 
-#if defined(_WIN32)
-    if (locked) {
-        (void)::VirtualUnlock(ptr, alloc_sz);
-    }
-    (void)::VirtualFree(ptr, 0u, MEM_RELEASE);
-#else
     if (locked) {
         (void)::munlock(ptr, alloc_sz);
     }
     (void)::munmap(ptr, alloc_sz);
-#endif
 }
 
 // -----------------------------------------------------------------------------
@@ -2016,7 +1989,7 @@ bool EpShortcutMoEExecutor::init(
     topts.dim        = cfg_.dim;
     topts.latent_dim = cfg_.latent_dim;
     if (topts.max_rows == 0u) {
-        topts.max_rows = kMaxBatchVerifyRows;
+        topts.max_rows = kMaxBatchRows;
     }
     if (!transport_.init(topts, err)) {
         return false;

@@ -109,8 +109,8 @@ int run_serve(Engine& e, const ServeOpts& so) {
 
     const int V = e.V;
     const int tmax = e.CH;
-    std::printf("INFO engine=ncsy-serve-0 arch=nemochonk backend=sycl gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=0 images=0 prefix_cache=%d\n",
-                V, tmax, e.n_resident, static_cast<int>(e.ents.size()), e.n_resident, static_cast<int>(e.ents.size()), static_cast<int>(e.ram_bytes >> 20), so.prefix_cache ? 1 : 0);
+    std::printf("INFO engine=ncsy-serve-0 arch=nemochonk backend=sycl gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d prefix_cache=%d\n",
+                V, tmax, e.n_resident, static_cast<int>(e.ents.size()), e.n_resident, static_cast<int>(e.ents.size()), static_cast<int>(e.pool_bytes >> 20), so.prefix_cache ? 1 : 0);
     std::printf("READY %d stop\n", e.o.max_ctx);
     std::fflush(stdout);
 
@@ -174,27 +174,24 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 else if (k == "seed") seed = static_cast<uint64_t>(std::strtoull(v.c_str(), nullptr, 10));
                 else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
                 else if (k == "image") has_img = true;
-                // predict= (a draft source of the verify loop in the CUDA engine) is ignored: this engine does not draft
             }
             if (prefill_only) max_new = 0;
+            bool bad_token = false;
             std::vector<int> ids;
             {
                 const char* p = csv.c_str();
                 char* endp = nullptr;
                 while (*p) {
                     const long v = std::strtol(p, &endp, 10);
-                    if (endp == p) { ids.clear(); break; }
+                    if (endp == p) { ids.clear(); bad_token = false; break; }
+                    if (v < 0 || v >= V) { bad_token = true; break; }
                     ids.push_back(static_cast<int>(v));
                     p = endp;
                     if (*p == ',') ++p;
                 }
             }
+            if (bad_token) { std::printf("ERR bad_token\n"); std::fflush(stdout); continue; }
             if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
-            {
-                bool bad = false;
-                for (int t : ids) if (t < 0 || t >= V) { bad = true; break; }
-                if (bad) { std::printf("ERR bad_token\n"); std::fflush(stdout); continue; }
-            }
             if (has_img) { std::printf("ERR images_not_enabled\n"); std::fflush(stdout); continue; }
             if (static_cast<int>(ids.size()) >= e.o.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
             std::mt19937_64 rng(seed);
@@ -251,7 +248,10 @@ int run_serve(Engine& e, const ServeOpts& so) {
             if (stopped) {
                 live.resize(static_cast<size_t>(o));
                 prune();
-                std::printf("DONE 0 %d %.2f 0.00 stopped 0 0 %d 0 0\n", n, pp_ms, reused);
+                e.fold_counters();
+                std::printf("DONE 0 %d %.2f 0.00 stopped %d %llu %llu\n", n, pp_ms, reused,
+                            static_cast<unsigned long long>(e.n_hit - h0),
+                            static_cast<unsigned long long>(e.n_hit - h0 + e.n_miss - m0));
                 std::fflush(stdout);
                 continue;
             }
@@ -259,7 +259,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
             e.fold_counters();
             const unsigned long long hits_pp = static_cast<unsigned long long>(e.n_hit - h0), look_pp = static_cast<unsigned long long>(e.n_hit - h0 + e.n_miss - m0);
             if (max_new == 0) {
-                std::printf("DONE 0 %d %.2f 0.00 length 0 0 %d %llu %llu\n", n, pp_ms, reused, hits_pp, look_pp);
+                std::printf("DONE 0 %d %.2f 0.00 length %d %llu %llu\n", n, pp_ms, reused, hits_pp, look_pp);
                 std::fflush(stdout);
                 continue;
             }
@@ -288,7 +288,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
             const double tg_ms = (now_s() - tg0) * 1000.0;
             add_ckpt();  // end of generation (covers the prompt and every token fed back)
             e.fold_counters();
-            std::printf("DONE %d %d %.2f %.2f %s 0 0 %d %llu %llu 0 0\n", gen_cnt, n, pp_ms, tg_ms, finish, reused, static_cast<unsigned long long>(e.n_hit - h0),
+            std::printf("DONE %d %d %.2f %.2f %s %d %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, reused, static_cast<unsigned long long>(e.n_hit - h0),
                         static_cast<unsigned long long>(e.n_hit - h0 + e.n_miss - m0));
             std::fflush(stdout);
         }

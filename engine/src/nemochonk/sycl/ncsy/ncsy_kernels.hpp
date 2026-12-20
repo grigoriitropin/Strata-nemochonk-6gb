@@ -794,8 +794,6 @@ inline void gemv_multi_lcr(sycl::queue& q, const MultiItem* it_, int nitems, int
     });
 }
 
-inline bool lc_ok(int code, int K) { return (code == C_E8P || code == C_S3K) ? (K % 256 == 0) : (code == C_MXFP4 ? (K % 256 == 0) : false); }
-
 // one sub-group per row; the codes E8P / S3K / MXFP4 take the lane-contiguous path, the rest dot_row1
 inline void gemv_multi_lc(sycl::queue& q, const MultiItem* it_, int nitems, int N, int K, const uint8_t* e8p) {
     const size_t rows = static_cast<size_t>(nitems) * N;

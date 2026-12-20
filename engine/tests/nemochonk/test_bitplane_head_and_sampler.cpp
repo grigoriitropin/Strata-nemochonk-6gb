@@ -59,7 +59,7 @@ void test_progressive_bitplane_zero_false_negatives() {
     ProgressiveBitplaneLmHead head;
     CHECK(head.init_from_s8k_bytes(s8k_raw.data(), V, K));
 
-    // Verify exact row extraction for dynamic DMTP context-vocab injection
+    // Verify exact row extraction
     std::vector<float> row_unpacked(K), row_extracted(K);
     unpack_s8k_row_to_fp32(s8k_raw.data() + 317u * row_s8k_bytes, K, row_unpacked.data());
     CHECK(head.extract_exact_vocab_row_fp32(317u, row_extracted.data()));

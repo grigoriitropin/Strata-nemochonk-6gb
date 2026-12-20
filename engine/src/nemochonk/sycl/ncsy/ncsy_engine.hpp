@@ -25,17 +25,10 @@
 #include <unordered_map>
 #include <vector>
 
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#include <psapi.h>
-#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#endif
 
 namespace ncsy {
 
@@ -78,21 +71,7 @@ static_assert(sizeof(ExpertEntry) == 32);
 struct MappedFile {
     const uint8_t* p = nullptr;
     uint64_t size = 0;
-#ifdef _WIN32
-    HANDLE hf = INVALID_HANDLE_VALUE, hm = nullptr;
-#endif
     bool open(const std::string& path) {
-#ifdef _WIN32
-        hf = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
-        if (hf == INVALID_HANDLE_VALUE) return false;
-        LARGE_INTEGER sz;
-        GetFileSizeEx(hf, &sz);
-        size = static_cast<uint64_t>(sz.QuadPart);
-        hm = CreateFileMappingA(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        if (!hm) return false;
-        p = static_cast<const uint8_t*>(MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0));
-        return p != nullptr;
-#else
         int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) return false;
         struct stat st;
@@ -102,7 +81,6 @@ struct MappedFile {
         if (m == MAP_FAILED) return false;
         p = static_cast<const uint8_t*>(m);
         return true;
-#endif
     }
 };
 

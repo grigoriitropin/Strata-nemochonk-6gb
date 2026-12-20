@@ -28,8 +28,8 @@ __global__ void k_readonly(const uint4* __restrict__ p, size_t n16, unsigned* __
 static int cmd_tkbench(Engine& e) {
     cudaStream_t st = e.st;
     const size_t FL = (size_t)512 << 20;
-    void* flush = nullptr;
-    CK(cudaMalloc(&flush, FL));
+    void* flush = e.d_tkflush;
+    if (!flush) { std::fprintf(stderr, "tkbench: L2 flush buffer was not allocated at load\n"); return 1; }
     cudaEvent_t ea, eb;
     CK(cudaEventCreate(&ea));
     CK(cudaEventCreate(&eb));
@@ -78,35 +78,66 @@ static int cmd_tkbench(Engine& e) {
     Layer& l = *gm;
     const int moe_slot = l.moe_slot;
     std::printf("layers: %d GDP mixers, %d DSA mixers, %d MoE, %d dense\n", n_gm, n_ds, n_moe, n_dn);
+    auto wbytes = [](const QLin& w) -> size_t {
+        if (w.kind == QLin::Q_INT8) return (size_t)w.N * w.K;
+        if (w.kind == QLin::Q_PACKED) return w.raw_bytes;
+        return (size_t)w.N * w.K * 2;
+    };
+    auto wdata = [](const QLin& w) -> const uint8_t* {
+        if (w.kind == QLin::Q_INT8) return reinterpret_cast<const uint8_t*>(w.q);
+        if (w.kind == QLin::Q_PACKED) return w.raw;
+        return reinterpret_cast<const uint8_t*>(w.bf);
+    };
+    const QLin& wi = l.gdp.w_in;
     tm("wide_read_rmsnorm (T=1)", [&] { nc_wide_read_rmsnorm(e.d_streams, l.a_read, l.attn_norm, e.d_normed, 1, H, R, EPS, st, false, nullptr); }, 44 + n_moe + 44);
     tm("wide_write (T=1)", [&] { nc_wide_write(e.d_streams, e.d_mixer, nullptr, l.a_write, l.a_ret, MAX_FORGET, 1, H, R, st, false); }, 44 + 44);
-    tm("gdp w_in GEMV 18528x3072", [&] { e.qlin(l.gdp.w_in, e.d_normed, 1, e.d_gdp_fused); }, n_gm);
-    tm("gdp w_in xprep + gemv_q8 (split)", [&] {
-        ncx::launch_xprep(e.d_normed, 1, H, l.gdp.w_in.fwht, e.d_xh, st);
-        ncx::launch_gemv_q8_bf16(l.gdp.w_in.q, l.gdp.w_in.sc, e.d_xh, 1, l.gdp.w_in.N, l.gdp.w_in.K, e.d_gdp_fused, st);
+    tm("gdp w_in GEMV 18528x3072", [&] { e.qlin(wi, e.d_normed, 1, e.d_gdp_fused); }, n_gm);
+    auto split_gemv = [&](const QLin& w, const bf16* x, bf16* y) {
+        if (w.kind == QLin::Q_INT8) {
+            ncx::launch_xprep(x, 1, w.K, w.fwht, e.d_xh, st);
+            ncx::launch_gemv_q8_bf16(w.q, w.sc, e.d_xh, 1, w.N, w.K, y, st);
+        } else if (w.kind == QLin::Q_PACKED) {
+            ncx::launch_xprep(x, 1, w.K, w.fwht, e.d_xh, st);
+            ncx::launch_gemv_packed_bf16(w.code, w.raw, e.d_xh, 1, w.N, w.K, y, st);
+        } else {
+            nc_bf16_linear(e.cb, x, w.bf, y, 1, w.N, w.K, st);
+        }
+    };
+    tm("gdp w_in xprep + gemv (split)", [&] { split_gemv(wi, e.d_normed, e.d_gdp_fused); }, n_gm);
+    tm("gdp w_in gemv only (x prepared)", [&] {
+        if (wi.kind == QLin::Q_INT8) ncx::launch_gemv_q8_bf16(wi.q, wi.sc, e.d_xh, 1, wi.N, wi.K, e.d_gdp_fused, st);
+        else if (wi.kind == QLin::Q_PACKED) ncx::launch_gemv_packed_bf16(wi.code, wi.raw, e.d_xh, 1, wi.N, wi.K, e.d_gdp_fused, st);
+        else e.qlin(wi, e.d_normed, 1, e.d_gdp_fused);
     }, n_gm);
-    tm("gdp w_in gemv_q8 only (x prepared)", [&] { ncx::launch_gemv_q8_bf16(l.gdp.w_in.q, l.gdp.w_in.sc, e.d_xh, 1, l.gdp.w_in.N, l.gdp.w_in.K, e.d_gdp_fused, st); }, n_gm);
     {
         unsigned* sink = nullptr;
         CK(cudaMalloc(&sink, 16));
-        const uint4* wp = reinterpret_cast<const uint4*>(l.gdp.w_in.q);
-        const size_t n16 = (size_t)l.gdp.w_in.N * l.gdp.w_in.K / 16;
-        tm("read-only 57MB blocks=752 unroll4", [&] { k_readonly<4><<<752, 256, 0, st>>>(wp, n16, sink); }, n_gm);
-        tm("read-only 57MB blocks=1504 unroll4", [&] { k_readonly<4><<<1504, 256, 0, st>>>(wp, n16, sink); }, n_gm);
-        tm("read-only 57MB blocks=376 unroll8", [&] { k_readonly<8><<<376, 256, 0, st>>>(wp, n16, sink); }, n_gm);
-        const uint4* hp = reinterpret_cast<const uint4*>(e.lm_head.q);
-        tm("read-only LM head 805MB blocks=752 u4", [&] { k_readonly<4><<<752, 256, 0, st>>>(hp, (size_t)VOCAB * H / 16, sink); });
-        tm("read-only 13MB (shared w1) blocks=752 u4", [&] { k_readonly<4><<<752, 256, 0, st>>>(reinterpret_cast<const uint4*>(l.sh_w1.q), (size_t)l.sh_w1.N * l.sh_w1.K / 16, sink); }, n_moe);
+        auto readonly = [&](const char* name, const QLin& w, int count) {
+            const uint8_t* p = wdata(w);
+            const size_t nb = wbytes(w);
+            const uint4* wp = reinterpret_cast<const uint4*>(p);
+            const size_t n16 = nb / 16;
+            char lab[160];
+            std::snprintf(lab, sizeof lab, "read-only %s %.1f MB blocks=752 u4", name, nb / 1e6);
+            tm(lab, [&] { k_readonly<4><<<752, 256, 0, st>>>(wp, n16, sink); }, count);
+            std::snprintf(lab, sizeof lab, "read-only %s %.1f MB blocks=1504 u4", name, nb / 1e6);
+            tm(lab, [&] { k_readonly<4><<<1504, 256, 0, st>>>(wp, n16, sink); }, count);
+            std::snprintf(lab, sizeof lab, "read-only %s %.1f MB blocks=376 u8", name, nb / 1e6);
+            tm(lab, [&] { k_readonly<8><<<376, 256, 0, st>>>(wp, n16, sink); }, count);
+        };
+        readonly("gdp w_in", l.gdp.w_in, n_gm);
+        readonly("LM head", e.lm_head, 1);
+        readonly("shared w1", l.sh_w1, n_moe);
     }
-    tm("gdp w_in stream-read only (ideal)",[&] { CK(cudaMemcpyAsync((char*)flush + ((size_t)256 << 20), l.gdp.w_in.q, (size_t)l.gdp.w_in.N * l.gdp.w_in.K, cudaMemcpyDeviceToDevice, st)); }, n_gm);
+    tm("gdp w_in stream-read only (ideal)", [&] { CK(cudaMemcpyAsync((char*)flush + ((size_t)256 << 20), wdata(wi), wbytes(wi), cudaMemcpyDeviceToDevice, st)); }, n_gm);
     tm("gdp wo GEMV 3072x1536",[&] { e.qlin(l.gdp.wo, e.d_gdp_onorm, 1, e.d_mixer); }, n_gm);
     tm("gdp conv1d+silu", [&] {
         nc_gdp_conv1d_silu_qkv(e.d_gdp_fused, e.d_gdp_qc, l.gdp.q_conv, l.gdp.conv_w, DQ, e.d_gdp_fused + DQ, e.d_gdp_kc, l.gdp.k_conv, l.gdp.conv_w + (size_t)DQ * 4, DK,
-                               e.d_gdp_fused + DQ + DK, e.d_gdp_vc, l.gdp.v_conv, l.gdp.conv_w + (size_t)(DQ + DK) * 4, DV, 1, st, nullptr, nullptr, nullptr);
+                               e.d_gdp_fused + DQ + DK, e.d_gdp_vc, l.gdp.v_conv, l.gdp.conv_w + (size_t)(DQ + DK) * 4, DV, 1, st);
     }, n_gm);
     tm("gdp recurrence", [&] {
         nc_gdp_recurrence(e.d_gdp_qc, e.d_gdp_kc, e.d_gdp_vc, e.d_gdp_fused + DQ + DK + DV + DG, e.d_gdp_fused + DQ + DK + DV + DG + DD, l.gdp.A_log, l.gdp.dt_bias, l.gdp.ssm,
-                          e.d_gdp_o, 1, GDP_HEADS, GDP_QK, GDP_V, GDP_HH, -1e30f, st, nullptr, false, false);
+                          e.d_gdp_o, 1, GDP_HEADS, GDP_QK, GDP_V, GDP_HH, -1e30f, st, false, false);
     }, n_gm);
     tm("gdp o_norm_gated", [&] { nc_gdp_o_norm_gated(e.d_gdp_o, e.d_gdp_fused + DQ + DK + DV, l.gdp.o_norm, e.d_gdp_onorm, 1, GDP_HEADS, GDP_V, EPS, st); }, n_gm);
     tm("router gate GEMV bf16 512x3072 f32", [&] { nc_bf16_linear_f32(e.cb, e.d_shortcut, l.gate, e.d_router, 1, NEXP, H, st); }, n_moe);

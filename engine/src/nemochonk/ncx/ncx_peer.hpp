@@ -51,7 +51,6 @@ public:
     int dev0() const { return dev0_; }
     int dev1() const { return dev1_; }
     uint64_t shard_bytes(int r) const { return shard_bytes_[r]; }
-    double peer_wait_ms() const { return 0; }
 
     // ---- per MoE layer (all calls are asynchronous) ----
     // 1) on st0 after router + down projection: send ids and latent to the peer and start its expert kernels.

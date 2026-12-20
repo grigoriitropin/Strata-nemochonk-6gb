@@ -1,14 +1,5 @@
 #pragma once
 // Included only by STRATA_ENABLE_HIP builds. CUDA builds use NVIDIA headers.
-#if defined(_WIN32)
-// hip_runtime.h pulls in <windows.h> on Windows: keep its min/max macros and the rarely used APIs out of the engine.
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#endif
 #include <cstdlib>
 #include <hip/hip_runtime.h>
 #include <hip/hip_version.h>
@@ -98,18 +89,7 @@
 #define cudaMalloc hipMalloc
 #define cudaOccupancyMaxActiveBlocksPerMultiprocessor hipOccupancyMaxActiveBlocksPerMultiprocessor
 #define cudaMallocHost(...) (::strata::hip_compat::malloc_host(__VA_ARGS__))
-#if defined(_WIN32)
-// Windows: hipMemGetInfo counts this process's own allocations only, so the desktop's and other programs' share of
-// the card is invisible to it, and VRAM sized by it overfills the card (WDDM then moves memory out to system RAM and
-// the GPU slows down).  Its free figure is lowered by what Windows' video memory budget for this process withholds
-// (src/core/device.cu; STRATA_WDDM_BUDGET=0: hipMemGetInfo as it is).
-namespace strata::hip_compat {
-hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
-}
-#define cudaMemGetInfo ::strata::hip_compat::mem_get_info
-#else
 #define cudaMemGetInfo hipMemGetInfo
-#endif
 #define cudaMemcpy hipMemcpy
 #define cudaMemcpy2DAsync hipMemcpy2DAsync
 #define cudaMemcpyAsync hipMemcpyAsync
@@ -156,14 +136,6 @@ inline bool mapped_coherent_enabled() noexcept {
 }
 template <typename T>
 inline hipError_t host_alloc(T** pointer, size_t bytes, unsigned int flags = cudaHostAllocDefault) {
-#if defined(_WIN32)
-    // Windows WDDM: hipHostMallocMapped without hipHostMallocCoherent allocates cached host pages
-    // whose CPU writes and GPU PCIe reads/atomics do not snoop each other, causing doorbell hangs
-    // and stale y_miss reads.  STRATA_HIP_MAPPED_COHERENT=0 restores plain flags for diagnostics.
-    if ((flags & cudaHostAllocMapped) != 0u && mapped_coherent_enabled()) {
-        flags |= hipHostMallocCoherent;
-    }
-#endif
     return hipHostMalloc(reinterpret_cast<void**>(pointer), bytes, flags);
 }
 // CUDA's runtime API takes any T** here; HIP's C signature takes void** only.

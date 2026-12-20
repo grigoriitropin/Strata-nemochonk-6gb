@@ -147,11 +147,7 @@ inline std::string st_read_all(const std::string& path, const StFile& file, std:
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return "cannot open " + path;
     bytes.resize(end);
-#if defined(_WIN32)
-    int rc = _fseeki64(f, (long long) file.data_start, SEEK_SET);
-#else
     int rc = fseeko(f, (off_t) file.data_start, SEEK_SET);
-#endif
     size_t got = rc == 0 ? std::fread(bytes.data(), 1, bytes.size(), f) : 0;
     std::fclose(f);
     return got == bytes.size() ? "" : "short read in " + path;
@@ -175,11 +171,7 @@ inline std::string st_read_all_parallel(const std::string& path, const StFile& f
             if (b >= e) return;
             FILE* f = std::fopen(path.c_str(), "rb");
             if (!f) { errs[(size_t) p] = "cannot open " + path; return; }
-#if defined(_WIN32)
-            int rc = _fseeki64(f, (long long) (file.data_start + b), SEEK_SET);
-#else
             int rc = fseeko(f, (off_t) (file.data_start + b), SEEK_SET);
-#endif
             size_t got = rc == 0 ? std::fread(buf.get() + b, 1, e - b, f) : 0;
             std::fclose(f);
             if (got != e - b) errs[(size_t) p] = "short read in " + path;
@@ -197,11 +189,7 @@ inline std::string st_read_tensor(const std::string& path, const StFile& file, c
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return "cannot open " + path;
     bytes.resize(t.end - t.begin);
-#if defined(_WIN32)
-    int rc = _fseeki64(f, (long long) (file.data_start + t.begin), SEEK_SET);
-#else
     int rc = fseeko(f, (off_t) (file.data_start + t.begin), SEEK_SET);
-#endif
     size_t got = rc == 0 ? std::fread(bytes.data(), 1, bytes.size(), f) : 0;
     std::fclose(f);
     return got == bytes.size() ? "" : "short read in " + path;

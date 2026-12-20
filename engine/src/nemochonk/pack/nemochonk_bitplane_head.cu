@@ -972,7 +972,7 @@ BitplaneEvalStats ProgressiveBitplaneLmHead::evaluate_batch_min_p(
 }
 
 // -----------------------------------------------------------------------------
-// Exact Row Gather Helper for `DMTP-5` Dynamic Draft Screening Head
+// Exact Row Gather Helper
 // -----------------------------------------------------------------------------
 bool ProgressiveBitplaneLmHead::extract_exact_vocab_row_fp32(
     uint32_t token_id,

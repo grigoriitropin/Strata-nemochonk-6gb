@@ -67,9 +67,15 @@ inline Probe probe_table(const uint8_t* frame, size_t table_off, uint64_t page, 
     if (p.ranges) {
         const StrataSectionEntry* v[STRATA_NUM_SECTIONS];
         size_t n = 0;
-        for (int i = 0; i < STRATA_NUM_SECTIONS; ++i)
-            if (p.sec[i].byte_length != 0) v[n++] = &p.sec[i];
-        std::sort(v, v + n, [](const StrataSectionEntry* a, const StrataSectionEntry* b) { return a->file_offset < b->file_offset; });
+        for (int i = 0; i < STRATA_NUM_SECTIONS; ++i) {
+            if (p.sec[i].byte_length == 0) continue;
+            size_t j = n++;
+            while (j > 0 && p.sec[i].file_offset < v[j - 1]->file_offset) {
+                v[j] = v[j - 1];
+                --j;
+            }
+            v[j] = &p.sec[i];
+        }
         for (size_t k = 1; k < n; ++k)
             if (v[k]->file_offset < v[k - 1]->file_offset + v[k - 1]->byte_length) {
                 fail(p.ranges, "Sections " + std::to_string(v[k - 1]->section_id) + " and " + std::to_string(v[k]->section_id) + " overlap");
@@ -163,17 +169,10 @@ inline bool strata_section3_entry_count(const StrataHeader& h, uint64_t s3_bytes
 // Size of an open file (0 when it cannot be told); the position is put back.
 inline uint64_t strata_file_size(std::FILE* fp) noexcept {
     if (!fp) return 0;
-#if defined(_WIN32)
-    const __int64 here = _ftelli64(fp);
-    if (here < 0 || _fseeki64(fp, 0, SEEK_END) != 0) return 0;
-    const __int64 end = _ftelli64(fp);
-    _fseeki64(fp, here, SEEK_SET);
-#else
     const off_t here = ftello(fp);
     if (here < 0 || fseeko(fp, 0, SEEK_END) != 0) return 0;
     const off_t end = ftello(fp);
     fseeko(fp, here, SEEK_SET);
-#endif
     return end > 0 ? static_cast<uint64_t>(end) : 0;
 }
 

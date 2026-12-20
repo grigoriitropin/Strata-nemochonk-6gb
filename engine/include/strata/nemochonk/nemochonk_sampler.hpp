@@ -340,8 +340,7 @@ inline uint8_t classify_utf8_piece(std::string_view piece) noexcept {
             piece == "[TOOL_CALLS]" || piece == "[AVAILABLE_TOOLS]" ||
             piece == "[/AVAILABLE_TOOLS]" || piece == "[TOOL_RESULTS]" ||
             piece == "[/TOOL_RESULTS]" || piece == "[SYSTEM_PROMPT]" ||
-            piece == "[/SYSTEM_PROMPT]" || piece == "[IMG]" ||
-            piece == "[IMG_BREAK]" || piece == "[IMG_END]" ||
+            piece == "[/SYSTEM_PROMPT]" ||
             piece.rfind("<|", 0) == 0 || piece.rfind("<SPECIAL_", 0) == 0) {
             return kNeutralAsciiCodeMath;
         }

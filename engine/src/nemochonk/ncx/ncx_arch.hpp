@@ -54,7 +54,6 @@ struct ArchInfo {
     ArchClass cls = ArchClass::UNKNOWN;
 };
 
-// kernel configs, launch shapes, graph policy, expert-pool policy and drafting policy of one class
 struct ArchConfig {
     // --- expert kernels (launch shapes) ---
     int w1_rows_per_warp = 4;   // k_expert_w1: rows per warp {1,2,4}
@@ -67,16 +66,6 @@ struct ArchConfig {
     int scratch_div = 8;        // scratch region = nslots / scratch_div ...
     int scratch_min = 16, scratch_max = 128;  // ... clamped to [min, max] slots
     double reserve_gib = 0.375; // VRAM kept free beyond the plan
-    // --- drafting policy ---
-    bool drafting_default_on = false;  // DMTP-5 is off by default until it measures faster than plain decode on this class
-    // sp-draft: lossless speculative decode of `ncx serve` (verify windows, greedy output identical to plain). Lookup / predicted-output drafts are
-    // on wherever the pool covers enough experts; the DMTP-5 chain (spec_mtp) only where its measured window cost pays.
-    bool spec_mtp = false;       // serve: draft with the DMTP-5 chain (needs --dmtp5); NCX_SPEC_MTP=0|1
-    int spec_max_t = 8;          // largest verify window (rows) of serve; NCX_SPEC_MAXT
-    double spec_gate = 1.0;      // MTP is drafted every cycle while its measured rate ratio vs plain is >= this (0 = every cycle); NCX_SPEC_MTPGATE
-    double spec_rho0 = 0.29;     // prior cost of one more window row as a share of a plain step (the policy measures the real one); NCX_SPEC_RHO
-    float dcut = 0.22f;
-    int max_draft_slots = 4;
     // --- expert kernels, int8 dp4a path (ncx_sm86_experts.cuh): activation quantised per 128-block, weights decoded to packed int8 ---
     float cpu_off_link_gbs = 18.f;  // CPU-expert auto policy (nc-vast): off when the measured pinned H2D bandwidth is at least this (GB/s); 0 = no probe
     double cpu_off_pool_frac = 0;  // > 0: no CPU experts for the misses when the VRAM pool holds at least this share of all experts (user --cpu-experts / NCX_CPU_EXPERTS win)
@@ -92,7 +81,7 @@ struct ArchConfig {
     bool bw_experts = false;       // sp-pp-bw: sm_120 block-scaled MXFP4 MMA (kind::mxf8f6f4) for the MXFP4 experts of the grouped prefill path; NCX_BW=1/0 overrides
     double cpu_on_pool_frac = 0;  // > 0: CPU experts for the misses even below 16 host threads while the pool holds less than this share of the experts (sp-fleet: 2080 Ti +47% decode)
     int default_tmax = 512;     // prefill chunk (tokens) when --tmax is not given
-    bool shortcut_overlap = false;  // nc-fastmtp: decode windows run the mixer on a 2nd stream beside the routed experts (ShortcutMoE: they read the pre-mixer residual)
+    bool shortcut_overlap = false;  // a decode step runs the mixer on a 2nd stream beside the routed experts (ShortcutMoE: they read the pre-mixer residual)
     bool measured = false;      // true only for entries measured on a card of this class
     const char* source = "";    // which card measured the numbers (or what they were copied from)
 };
@@ -150,7 +139,7 @@ inline ArchConfig arch_table(ArchClass c) {
     switch (c) {
         case ArchClass::BW_BIG:
             k.measured = true;
-            k.shortcut_overlap = true;  // nc-fastmtp 12-18: measured on an RTX 5090 (Compact, pool mode)
+            k.shortcut_overlap = true;  // measured on an RTX 5090 (Compact, pool mode)
             k.grouped_prefill = true;   // sp-trunk 12-19: TF32 tensor-core grouped experts for prefill (nc/spark ef143e83de): PRO 6000 Compact 4096 prefill 783 -> 2403 tok/s
             k.grouped_i8 = 1;  // sp-pp 12-19: INT8 mma.sync m16n8k32 grouped experts (ncx_expert_grouped_i8.inc), golden within noise of TF32
             k.bw_experts = false;       // sp-pp-bw 12-19: block-scaled MMA (mxf8f6f4) experts for the grouped prefill, see ncx_expert_bw.inc // sp-pp integrator: OFF by default (NCX_BW=1 turns it on); the INT8 grouped path is the sm_120 default (same-box e2e 4852 / 6233 vs 4770 / 6078)
@@ -159,15 +148,8 @@ inline ArchConfig arch_table(ArchClass c) {
             // kernels per layer call (kbench T=1 mixed 70 -> 25.5 us, T=5 173 -> 64 us) and moves pool-mode decode (30 GiB cap, ~5090) 137 -> 172 tok/s, prefill 601 -> 1269.
             k.trunk_dp = true;  // sp-trunk 12-19: dp4a trunk GEMV (ncx_sm86_trunk.cuh) on BW-big: Compact decode 194 -> 200.8, Ultra 176.9 -> 210.8 tok/s (PRO 6000); decode-path golden (--tmax 1) Compact top-1 0.9305 KL 0.0673 vs 0.9291 / 0.0674 without
             k.default_tmax = 1024;  // sp-pp 12-19: kept at 1024: 5090 box (pool mode) prefill 4K / 32K tmax 1024 4833 / 6104 vs 4096 4329 / 6489, but decode 221.8 vs 202.2 (a bigger row scratch takes pool slots). PRO 6000 (full residency) can take 4096: not measured here. sp-trunk: PRO 6000 Compact prefill 4096: tmax 512 2454, 1024 2921, 2048 3196, 4096 3334 tok/s (decode unchanged in full mode); 5090 pool mode 1024 is the compromise (scratch grows with tmax and takes pool slots: 2048 cost 1.2 GiB of experts, decode -4..-8%)
-            k.expert_i8 = 1;  // sp-moe 12-19: int8 activations (one dp4a plane) instead of 16-bit: golden unchanged (PRO 6000 36 prompts: Compact 0.9297 / KL 0.0675, Ultra 0.9730 / 0.0117 vs 0.9299 / 0.0675, 0.9736 / 0.0117), identity kept; 3090 +2.5% decode (87.7 vs 85.6), drafted +3%
-            // sp-draft 12-19 (lossless drafting, greedy output identical to plain in every run): with the dp4a experts a verify row costs 0.12 of a step on the
-            // 5090 / PRO 6000 (T2 6.3 ms vs T1 5.6), so ONE DMTP-5 draft per cycle pays: serve drafts it every cycle (gate 0) and does not run the 4-slot second
-            // pass (dcut > 1: it costs 0.6 ms and its extra drafts are almost never accepted). Compact chat prompts, spec2 plain -> drafting: PRO 6000 181 -> 231,
-            // 5090 152-174 -> 231, 5090 Ultra 135 -> 185 tok/s (tau 1.6); the default policy (rate-ratio gate, dcut 0.22) gave 196 / 195 / 161.
-            k.spec_mtp = true;
-            k.spec_gate = 0.0;
-            k.dcut = 1.01f;
-            k.source = "RTX PRO 6000 Blackwell (188 SMs, 128 MB L2) 12-18: kbench + bench; sp-moe 12-19: dp4a experts; sp-draft 12-19: one MTP draft per cycle";
+            k.expert_i8 = 1;  // sp-moe 12-19: int8 activations (one dp4a plane) instead of 16-bit: golden unchanged (PRO 6000 36 prompts: Compact 0.9297 / KL 0.0675, Ultra 0.9730 / 0.0117 vs 0.9299 / 0.0675, 0.9736 / 0.0117), identity kept; 3090 +2.5% decode (87.7 vs 85.6)
+            k.source = "RTX PRO 6000 Blackwell (188 SMs, 128 MB L2) 12-18: kbench + bench; sp-moe 12-19: dp4a experts";
             break;
         case ArchClass::BW_SMALL:
             // RTX 5080 / 5070 Ti / 5070 / 5060 Ti (Vast, nc-vast 12-18), Compact, bench 4096 prefill + 128 decode. Pool mode (16 GiB cards hold ~30% of the
@@ -216,7 +198,6 @@ inline ArchConfig arch_table(ArchClass c) {
             k.default_tmax = 1024;     // 740 tok/s at 512, 884 at 1024
             // expert_int8 stays off: +4% decode (36.6 tok/s) but the greedy tokens change (4 prompts x 96 tokens differ), not golden-checked
             // graphs stay on: 35.1 vs 33.7 tok/s without
-            k.drafting_default_on = false;  // DMTP-5 measured x1.0 to x1.06 here (cycle cost about 2 plain steps)
             k.source = "DGX Spark GB10 (48 SMs, UMA, 273 GB/s) 12-18: bench / longctx / golden (nc-spark)";
             break;
         // Measured by nc-vast2 on Vast rentals 12-18 (Compact pack, pool mode, bench prefill 2048 / decode 128, 2 repeats; golden = 10 teacher prompts, 1403 positions).
@@ -228,17 +209,17 @@ inline ArchConfig arch_table(ArchClass c) {
             k.grouped_f16 = true;  // sp-pp-old 12-19: FP16 wmma grouped experts + FP16 cuBLAS trunk for prefill
             k.expert_i8 = 2;  // sp-fleet 05:15 (2080 Ti):16-bit-activation dp4a experts decode +6%, prefill +24%, golden 92.30 / 0.0846
             k.cpu_on_pool_frac = 0.40;  // sp-fleet 05:15: CPU experts (8 threads) decode +47% on a 12-thread host when the pool holds < 40% of the experts
-            k.source = "RTX 2080 Ti 11 GB (Vast, PCIe 3.0) 12-18: tmax 1024 prefill +26% (decode -4%), int8 experts prefill +14% decode +4%; W1R/W2P/scratch flat; DMTP-5 x0.68 so off";
+            k.source = "RTX 2080 Ti 11 GB (Vast, PCIe 3.0) 12-18: tmax 1024 prefill +26% (decode -4%), int8 experts prefill +14% decode +4%; W1R/W2P/scratch flat";
             break;
         case ArchClass::VOLTA:
             k.w1_rows_per_warp = 2; k.w2_passes = 2; k.default_tmax = 1024; k.expert_int8 = true; k.measured = true;
             k.grouped_f16 = true;  // sp-pp-old 12-19: FP16 wmma grouped experts + FP16 cuBLAS trunk for prefill
             k.expert_i8 = 2;  // sp-fleet 05:15 (V100):decode +14%, prefill +54%, golden 92.09 / 0.0839; chunk 1024 (07:36: 2048 costs 3% decode, prefill flat)
-            k.source = "Tesla V100-SXM2 16 GB (Vast, PCIe 3.0) 12-18: tmax 2048 + int8 experts prefill 109 -> 160 tok/s (+46%), decode +1-3%, W1R=2/W2P=2 +2%; DMTP-5 x0.74 so off";
+            k.source = "Tesla V100-SXM2 16 GB (Vast, PCIe 3.0) 12-18: tmax 2048 + int8 experts prefill 109 -> 160 tok/s (+46%), decode +1-3%, W1R=2/W2P=2 +2%";
             break;
         case ArchClass::PASCAL:
             k.w1_rows_per_warp = 2; k.default_tmax = 1024; k.expert_int8 = true; k.measured = true;
-            k.source = "Tesla P40 24 GB (Vast, PCIe 3.0) 12-18: W1R=2 decode +6%, int8 experts decode +12% prefill +19%, tmax 1024 prefill +6%; GTX 1080 Ti checked for tokens; DMTP-5 x0.88 on the 1080 Ti so off";
+            k.source = "Tesla P40 24 GB (Vast, PCIe 3.0) 12-18: W1R=2 decode +6%, int8 experts decode +12% prefill +19%, tmax 1024 prefill +6%; GTX 1080 Ti checked for tokens";
             break;
         // AMD (nc-hip / sp-hip lane): their own entries so that no AMD card falls into an NVIDIA class by its reported compute capability.
         // The int8 dp4a expert + trunk kernels (ncx_sm86_*.cuh) run on v_dot4 (sudot4 on gfx11 / gfx12, sdot4 on gfx103x).
@@ -246,11 +227,6 @@ inline ArchConfig arch_table(ArchClass c) {
             k.gdp_wy = false;  // sp-hip PP: the chunked WY prefill (hipBLAS strided sgemm) costs 2.9 ms/token on the R9700 (58%% of the prefill) vs 0.026 with the per-token recurrence kernel; equal or better on gfx1100 (0.128 vs 0.087)
             k.trunk_dp = true; k.expert_i8 = 2;
             k.grouped_prefill = true;  // sp-hip PP: f16 WMMA grouped experts for prefill chunks (ncx_expert_grouped_hip.inc): R9700 4K prefill 272 -> 343 tok/s. The int8 trunk GEMM (wmma_gemm, ncx_hip_gemm.cuh) is slower than dequant + hipBLAS on gfx12 (287 vs 343 with both) and stays off.  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
-            // sp-rdna4 12-19: lossless DMTP-5 drafting pays on this bandwidth-bound card: a 2-row verify window costs 15.9 ms against 12.9 ms for one row (the trunk is read once), so one
-            // draft per cycle (BW-big policy: gate 0, dcut 1.01) at tau 1.58 gives spec2 plain 72.6 -> 101.5 tok/s (x1.40), outputs identical 4/4; the default gate / dcut gave x1.18.
-            k.spec_mtp = true;
-            k.spec_gate = 0.0;
-            k.dcut = 1.01f;
             k.measured = true;  // R9700 (theompc, Windows) 12-19: Compact decode 47.5 -> 75.5 tok/s; the prefill chunk does not matter (tmax 512 / 1024 / 2048 / 4096: 260 / 253 / 266 / 262 prefill, 75.5 / 75.4 / 74.4 / 73.5 decode)
             k.source = "R9700 gfx1201 (theompc, sp-hip 12-19): int8 dot4 experts + trunk, pinned RAM tier on Windows"; break;
         case ArchClass::RDNA3:
@@ -305,15 +281,7 @@ inline void arch_apply_env(ArchConfig& k) {
     k.scratch_div = env_int("NCX_SCRATCH_DIV", k.scratch_div);
     k.scratch_max = env_int("NCX_SCRATCH_MAX", k.scratch_max);
     if (const char* v = std::getenv("NCX_RESERVE_GIB")) k.reserve_gib = std::atof(v);
-    if (const char* v = std::getenv("NCX_DRAFT")) k.drafting_default_on = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_OVERLAP")) k.shortcut_overlap = std::atoi(v) != 0;
-    if (const char* v = std::getenv("NCX_DCUT")) k.dcut = (float)std::atof(v);
-    if (const char* v = std::getenv("NCX_SPEC_MTP")) k.spec_mtp = std::atoi(v) != 0;
-    k.spec_max_t = env_int("NCX_SPEC_MAXT", k.spec_max_t);
-    if (k.spec_max_t < 1) k.spec_max_t = 1;
-    if (k.spec_max_t > 8) k.spec_max_t = 8;
-    if (const char* v = std::getenv("NCX_SPEC_RHO")) k.spec_rho0 = std::atof(v);
-    if (const char* v = std::getenv("NCX_SPEC_MTPGATE")) k.spec_gate = std::atof(v);
     k.default_tmax = env_int("NCX_TMAX", k.default_tmax);
     k.expert_i8 = env_int("NCX_EXP_I8", k.expert_i8);
     if (const char* v = std::getenv("NCX_CPU_LINK_GBS")) k.cpu_off_link_gbs = (float)std::atof(v);
@@ -334,10 +302,10 @@ inline void arch_apply_env(ArchConfig& k) {
 inline void arch_print(const ArchInfo& a, const ArchConfig& k) {
     std::fprintf(stderr,
                  "[ncx] ARCH %s: sm_%d, %d SMs, L2 %.0f MiB, VRAM %.1f GiB (%s) -> class %s, table: %s%s | w1 rows/warp %d, w2 passes %d, graphs %s (T<=%d), "
-                 "scratch 1/%d [%d..%d] slots, reserve %.3f GiB, drafting default %s, tmax %d\n",
+                 "scratch 1/%d [%d..%d] slots, reserve %.3f GiB, tmax %d, experts %s\n",
                  a.name.c_str(), a.sm, a.sm_count, a.l2_bytes / 1048576.0, a.vram_bytes / 1073741824.0, a.integrated ? "UMA" : "discrete", arch_class_name(a.cls),
                  k.source, k.measured ? "" : " [UNMEASURED COPY]", k.w1_rows_per_warp, k.w2_passes, k.graphs ? "on" : "off", k.graph_max_t, k.scratch_div,
-                 k.scratch_min, k.scratch_max, k.reserve_gib, k.drafting_default_on ? "on" : "off", k.default_tmax,
+                 k.scratch_min, k.scratch_max, k.reserve_gib, k.default_tmax,
                  k.expert_i8 >= 2 ? "int8 dp4a, 16-bit activations" : (k.expert_i8 == 1 ? "int8 dp4a, int8 activations" : (k.expert_int8 ? "int8 (nc-cuda path)" : "float")));
 }
 

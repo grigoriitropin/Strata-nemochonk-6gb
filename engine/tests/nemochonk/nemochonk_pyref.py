@@ -11,14 +11,11 @@ Generates:
      (dim=256, 6 Megatron blocks covering M, -, *E, ME, 16 experts top-4 mixing
       CODEC_MXFP4=9, CODEC_S2_E8P=7, CODEC_S3_K=3, CODEC_S4_K=4, CODEC_S6_K=6,
       CODEC_S8_K=8, Section 0 ZSTD + skippable padding, Section 1 trunk +
-      sq.e8p_tables + STRP, Section 2 512-row MXFP4 draft head + k=2 lookahead,
-      Section 3 32 B directory, Section 4 16 KiB-aligned slabs, Section 5
+      sq.e8p_tables + STRP, Section 3 32 B directory, Section 4 16 KiB-aligned slabs, Section 5
       STCHK31\\0 golden selfcheck vectors).
   2. `nemochonk_multipart-01.strata` + `nemochonk_multipart-02.strata`:
      Multi-part `.strata v1.2` pair split cleanly at the Section 3/4 boundary.
-  3. `nemochonk_dmtp5_tiny.strata`: `.strata v1.2` DMTP-5 drafter fixture with
-     64 B `DMTP5Header` (`DMTP5V31`).
-  4. `ref_forward.json`: Exact FP64/FP32 reference forward outputs for 12 tokens.
+  3. `ref_forward.json`: Exact FP64/FP32 reference forward outputs for 12 tokens.
 
 Usage:
   python3 engine/tests/nemochonk/nemochonk_pyref.py make-all OUT_DIR
@@ -36,7 +33,6 @@ from typing import Dict, List, Sequence, Tuple
 
 MAGIC_V12 = b"STRATA\x00\x01"
 MAGIC_SELFCHECK = b"STCHK31\x00"
-MAGIC_DMTP5 = b"DMTP5V31"
 PAGE = 16384
 TENSOR_ALIGN = 256
 QK_S = 256
@@ -67,7 +63,6 @@ E2M1_TABLE = [
 SEC_STRUCT = struct.Struct("<QQ32sIIQ")
 EXP_STRUCT = struct.Struct("<HBBHHQIIII")
 STRP_STRUCT = struct.Struct("<HHffI")
-DMTP5_STRUCT = struct.Struct("<8sIIIIIIffII16s")
 CHK_STRUCT = struct.Struct("<8sII")
 
 
@@ -608,8 +603,6 @@ TINY_CFG = {
     "wide_max_forget": 0.1,
     "rms_eps": 1e-5,
     "expert_norm_absorbed": True,
-    "screen_vocab_size": 512,
-    "draft_ctx_rows": 64,
 }
 
 # 6 Megatron blocks covering all 4 topologies: M, -, ME, *E
@@ -771,25 +764,23 @@ def build_core_sections(seed: int = 20261218) -> Dict[str, object]:
     sec3_b = pad16k(bytes(sec3))
     sec4_b = pad16k(bytes(sec4))
 
-    # Section 2: 512-row MXFP4 draft screening head + k=2 lookahead router
-    sec2 = bytearray()
-    idx2: List[dict] = []
-
-    def add2_raw(name: str, fmt: str, shape: List[int], raw: bytes) -> None:
-        pad = (-len(sec2)) % TENSOR_ALIGN
-        if pad:
-            sec2.extend(b"\x00" * pad)
-        off = len(sec2)
-        sec2.extend(raw)
-        idx2.append({"name": name, "format": fmt, "shape": shape, "offset": off, "bytes": len(raw)})
-
-    scr_raw, _ = make_fast_matrix(rng, c["screen_vocab_size"], D, CODEC_MXFP4, 0.1)
-    add2_raw("dmtp5.screen_head.weight", "MXFP4", [c["screen_vocab_size"], D], scr_raw)
-    for m in range(n_moe):
-        la_raw, _ = make_fast_matrix(rng, n_exp, D, CODEC_S8_K, 0.1)
-        add2_raw(f"lookahead_router_k2.layers.{m}.weight", "S8_K", [n_exp, D], la_raw)
-        add2_raw(f"lookahead_router_k2.layers.{m}.bias", "F32", [n_exp], pack_f32_list(rng.vec(n_exp, 0.05)))
-    sec2_b = pad16k(bytes(sec2))
+    # Section 2: expert residency prior (`strp_prior_f32`), one p_hit per expert slab
+    prior_vals = [
+        f32_round(max(0.01, (n_exp - eid) / float(n_exp * 2)))
+        for _ in range(n_moe)
+        for eid in range(n_exp)
+    ]
+    prior_raw = pack_f32_list(prior_vals)
+    idx2: List[dict] = [
+        {
+            "name": "strp_prior_f32",
+            "format": "F32",
+            "shape": [1, n_moe * n_exp],
+            "offset": 0,
+            "bytes": len(prior_raw),
+        }
+    ]
+    sec2_b = pad16k(prior_raw)
 
     # Section 5: "STCHK31\0" binary self-check golden vectors for all 6 codecs
     # Exact wire format (§2.6): 16 B header ("STCHK31\0", num_records, flags) followed by
@@ -859,57 +850,6 @@ def write_strata_v12(out_path: str, sections: Dict[int, bytes], flags: int = 1,
             sb = sections.get(sid, b"")
             if sb:
                 f.write(sb)
-
-
-def write_dmtp5_fixture(out_path: str, seed: int = 20261219) -> None:
-    rng = FastRng(seed)
-    c = TINY_CFG
-    D = c["dim"]
-    rank = 64
-    slots = 4
-
-    sec1 = bytearray()
-    idx1: List[dict] = []
-
-    def add1(name: str, fmt: str, shape: List[int], raw: bytes) -> None:
-        pad = (-len(sec1)) % TENSOR_ALIGN
-        if pad:
-            sec1.extend(b"\x00" * pad)
-        off = len(sec1)
-        sec1.extend(raw)
-        idx1.append({"name": name, "format": fmt, "shape": shape, "offset": off, "bytes": len(raw)})
-
-    dmtp_hdr = DMTP5_STRUCT.pack(
-        MAGIC_DMTP5, 310, slots, rank, 64, c["screen_vocab_size"], 8,
-        2.4, 0.35, 64, 1024, b"\x00" * 16
-    )
-    add1("dmtp5.header", "U8", [64], dmtp_hdr)
-    add1("dmtp5.lora_A", "F32", [slots, rank, D], pack_f32_list(rng.vec(slots * rank * D, 0.05)))
-    add1("dmtp5.lora_B", "F32", [slots, D, rank], pack_f32_list(rng.vec(slots * D * rank, 0.05)))
-    add1("dmtp5.litetree_proj", "F32", [64, D], pack_f32_list(rng.vec(64 * D, 0.05)))
-    sec1_b = pad16k(bytes(sec1))
-
-    scr_raw, _ = make_fast_matrix(rng, c["screen_vocab_size"], D, CODEC_MXFP4, 0.1)
-    idx2 = [{"name": "dmtp5.screen_head.weight", "format": "MXFP4", "shape": [c["screen_vocab_size"], D], "offset": 0, "bytes": len(scr_raw)}]
-    sec2_b = pad16k(scr_raw)
-
-    manifest = {
-        "format": "strata/1.2",
-        "arch": "nemochonk_dmtp5_v31",
-        "page_alignment_bytes": PAGE,
-        "profile": 4,
-        "dmtp5": {
-            "version": 310,
-            "num_continuation_slots": slots,
-            "lora_rank": rank,
-            "screen_vocab_size": c["screen_vocab_size"],
-            "dynamic_ctx_rows": 1024,
-        },
-        "trunk_tensors": idx1,
-        "section2_tensors": idx2,
-    }
-    sec0_b = zstd_write_raw_frame(json.dumps(manifest).encode("utf-8"))
-    write_strata_v12(out_path, {0: sec0_b, 1: sec1_b, 2: sec2_b}, flags=1, profile=4)
 
 
 # -----------------------------------------------------------------------------
@@ -1229,11 +1169,7 @@ def make_all(out_dir: str) -> None:
         companion_sha256=sec3_sha,
     )
 
-    # 3. DMTP-5 drafter fixture
-    dmtp5_path = os.path.join(out_dir, "nemochonk_dmtp5_tiny.strata")
-    write_dmtp5_fixture(dmtp5_path)
-
-    # 4. 12-token FP64/FP32 forward reference
+    # 3. 12-token FP64/FP32 forward reference
     token_ids = [5, 17, 100, 42, 7, 300, 12, 9, 33, 2, 64, 201]
     ref_out = compute_reference_forward(core, token_ids)
     ref_path = os.path.join(out_dir, "ref_forward.json")
@@ -1243,15 +1179,14 @@ def make_all(out_dir: str) -> None:
     print(
         f"make-all wrote: {core_path} ({os.path.getsize(core_path)} B), "
         f"{mp_path_1} ({os.path.getsize(mp_path_1)} B), "
-        f"{mp_path_2} ({os.path.getsize(mp_path_2)} B), "
-        f"{dmtp5_path} ({os.path.getsize(dmtp5_path)} B), {ref_path}"
+        f"{mp_path_2} ({os.path.getsize(mp_path_2)} B), {ref_path}"
     )
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="NemoChonk Python Reference & .strata v1.2 Fixture Generator")
     sp = ap.add_subparsers(dest="cmd", required=True)
-    p_all = sp.add_parser("make-all", help="Generate core, multipart, DMTP-5, and ref_forward.json fixtures")
+    p_all = sp.add_parser("make-all", help="Generate core, multipart and ref_forward.json fixtures")
     p_all.add_argument("out_dir")
     args = ap.parse_args()
     if args.cmd == "make-all":

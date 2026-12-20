@@ -1,12 +1,12 @@
 // =============================================================================
 // engine/src/nemochonk/nemochonk_pack_verifier.cpp
 //
-// First-party C++20 `.strata v1.2 / v3.1` Zero-Day Pack Auditor supporting all
-// four NemoChonk-Nano-95B-A7B release shard profiles (`TieredCore`,
-// `UnifiedCore`, `VisionShard`, `DrafterShard`), self-contained streaming
+// First-party C++20 `.strata v1.2 / v3.1` Zero-Day Pack Auditor supporting both
+// NemoChonk-Nano-95B-A7B release shard profiles (`TieredCore`, `UnifiedCore`),
+// self-contained streaming
 // SHA-256 verification, 16 KiB alignment checks, multi-part header checks,
 // Section-0 ZSTD manifest checks, Section-3/4 expert slab + STRP validation,
-// DMTP-5 header validation, and Section-5 `"STCHK31\0"` golden self-check.
+// and Section-5 `"STCHK31\0"` golden self-check.
 // =============================================================================
 
 #include "strata/nemochonk/nemochonk_pack_verifier.hpp"
@@ -205,26 +205,13 @@ struct FileCloser {
 using UniqueFile = std::unique_ptr<std::FILE, FileCloser>;
 
 bool seek_abs(std::FILE* fp, uint64_t off) noexcept {
-#if defined(_WIN32)
-    return _fseeki64(fp, static_cast<__int64>(off), SEEK_SET) == 0;
-#else
     return fseeko(fp, static_cast<off_t>(off), SEEK_SET) == 0;
-#endif
 }
 
 uint64_t query_file_size(std::FILE* fp) noexcept {
     if (!fp) {
         return 0ull;
     }
-#if defined(_WIN32)
-    const __int64 cur = _ftelli64(fp);
-    if (cur < 0 || _fseeki64(fp, 0, SEEK_END) != 0) {
-        return 0ull;
-    }
-    const __int64 end = _ftelli64(fp);
-    _fseeki64(fp, cur, SEEK_SET);
-    return (end > 0) ? static_cast<uint64_t>(end) : 0ull;
-#else
     const off_t cur = ftello(fp);
     if (cur < 0 || fseeko(fp, 0, SEEK_END) != 0) {
         return 0ull;
@@ -232,7 +219,6 @@ uint64_t query_file_size(std::FILE* fp) noexcept {
     const off_t end = ftello(fp);
     fseeko(fp, cur, SEEK_SET);
     return (end > 0) ? static_cast<uint64_t>(end) : 0ull;
-#endif
 }
 
 bool read_exact_at(
@@ -353,7 +339,7 @@ std::string format_part_path(const std::string& prefix, uint32_t part_num, int w
 }
 
 bool is_supported_profile(uint16_t profile) noexcept {
-    return profile == 0u || profile == 1u || profile == 3u || profile == 4u;
+    return profile == 0u || profile == 1u;
 }
 
 bool is_valid_expert_codec(uint8_t code) noexcept {
@@ -777,7 +763,7 @@ bool validate_part_header_16k(
     }
     if (!is_supported_profile(hdr.profile)) {
         err = "Unsupported .strata profile=" + std::to_string(hdr.profile) +
-              " (expected 0=TieredCore, 1=UnifiedCore, 3=VisionShard, 4=DrafterShard) in '" + path + "'";
+              " (expected 0=TieredCore, 1=UnifiedCore) in '" + path + "'";
         return false;
     }
 
@@ -845,9 +831,8 @@ bool validate_part_header_16k(
 }
 
 // What a pack is, from header profile + manifest architecture. The real release packs use
-// the `nemochonk_mistral5_*` / `nemochonk_pixtral_*` tags; the synthetic CTest fixtures use the
-// older `nemochonk_*_v31` tags. The real DMTP5 pack is header profile 0 (not 4).
-enum class PackKind { Unknown, Core, Drafter, Vision };
+// the `nemochonk_mistral5_*` tag; the synthetic CTest fixtures use the older `nemochonk_*_v31` tag.
+enum class PackKind { Unknown, Core };
 
 struct ArchRule {
     uint16_t    profile;
@@ -859,13 +844,8 @@ struct ArchRule {
 constexpr ArchRule kArchRules[] = {
     {0u, "nemochonk_mistral5_nano_95b_a7b",       PackKind::Core,    true},
     {1u, "nemochonk_mistral5_nano_95b_a7b",       PackKind::Core,    true},
-    {0u, "nemochonk_mistral5_nano_95b_a7b_dmtp5", PackKind::Drafter, true},
-    {4u, "nemochonk_mistral5_nano_95b_a7b_dmtp5", PackKind::Drafter, true},
-    {3u, "nemochonk_pixtral_vision_30l",          PackKind::Vision,  true},
     {0u, "nemochonk_nano_v31",                    PackKind::Core,    false},
     {1u, "nemochonk_nano_v31",                    PackKind::Core,    false},
-    {3u, "nemochonk_vision_v31",                  PackKind::Vision,  false},
-    {4u, "nemochonk_dmtp5_v31",                   PackKind::Drafter, false},
 };
 
 const ArchRule* find_arch_rule(uint16_t profile, const std::string& arch) noexcept {
@@ -918,8 +898,6 @@ const char* NemoChonkPackVerifier::profile_name(uint16_t profile) noexcept {
     switch (profile) {
         case 0u: return "TieredCore";
         case 1u: return "UnifiedCore";
-        case 3u: return "VisionShard";
-        case 4u: return "DrafterShard";
         default: return "Unknown";
     }
 }
@@ -1295,13 +1273,9 @@ PackAuditReport NemoChonkPackVerifier::verify_file(
         } else if (fv->s != "strata_v3.1_c1.2") {
             report.warnings.push_back("Manifest format_version '" + fv->s + "' (this verifier knows strata_v3.1_c1.2)");
         }
-        // Manifest profile, when given, must agree with the header profile.
+        // Manifest profile, when given numerically, must agree with the header profile.
         if (const JsonValue* pv = manifest_root.get("profile")) {
-            const bool says_vision = pv->type == JsonValue::Str && pv->s.find("VISION") != std::string::npos;
-            const bool mismatch =
-                (pv->type == JsonValue::Num && pv->as_u64() != report.profile) ||
-                (pv->type == JsonValue::Str && says_vision != (report.profile == 3u));
-            if (mismatch) {
+            if (pv->type == JsonValue::Num && pv->as_u64() != report.profile) {
                 report.errors.push_back("Manifest profile does not match header profile " +
                                         std::to_string(report.profile));
             }
@@ -1330,16 +1304,6 @@ PackAuditReport NemoChonkPackVerifier::verify_file(
         }
     } else if (kind == PackKind::Core) {
         report.errors.push_back("Core pack manifest has neither 'vocab_size' nor tok_embeddings / output.weight");
-    } else if (report.profile == 4u) {
-        const JsonValue* sv = find_manifest_key(manifest_root, "screen_vocab_size");
-        if (!sv) {
-            if (const JsonValue* d5_obj = manifest_root.get("dmtp5")) {
-                sv = d5_obj->get("screen_vocab_size");
-            }
-        }
-        if (sv && sv->type == JsonValue::Num && sv->is_int && sv->i64 > 0) {
-            report.vocab_size = static_cast<uint32_t>(sv->i64);
-        }
     }
 
     const ModelConfig& cfg = reader.config();
@@ -1417,9 +1381,8 @@ PackAuditReport NemoChonkPackVerifier::verify_file(
     }
 
     // 5. Profile-Specific Deep Validation
-    if (kind == PackKind::Core || (kind == PackKind::Drafter && real_pack)) {
-        // Core pack (`TieredCore` / `UnifiedCore`), and the real DMTP5 pack, which carries one
-        // 512-expert MoE layer (`mtp_layers.0`) in the same Section 3/4 layout.
+    if (kind == PackKind::Core) {
+        // Core pack (`TieredCore` / `UnifiedCore`).
         if (sec1_len == 0ull) {
             report.errors.push_back("Core pack missing non-empty Section 1 trunk arena");
         }
@@ -1633,182 +1596,6 @@ PackAuditReport NemoChonkPackVerifier::verify_file(
                     report.errors.push_back("total_routed_experts=" + std::to_string(tre->as_u64(0)) +
                                             " but the directory has " + std::to_string(reader.experts().size()));
                 }
-            }
-        }
-
-        // Real DMTP5 pack: MTP block tensors + adapter, hot MXFP4 / cold S2_E8P split, prior.
-        if (kind == PackKind::Drafter && real_pack) {
-            static constexpr const char* kReq[] = {
-                "mtp_norm_e.weight", "mtp_norm_h.weight", "mtp_linear.weight", "mtp_norm.weight",
-                "mtp_layers.0.attention.wq.weight", "mtp_layers.0.attention.wk.weight",
-                "mtp_layers.0.attention.wv.weight", "mtp_layers.0.attention.wo.weight",
-                "mtp_layers.0.gate.weight", "mtp_layers.0.router_biases",
-                "mtp_layers.0.shared_experts.w1.weight", "mtp_layers.0.shared_experts.w2.weight",
-                "dmtp5.slot_pos_emb", "dmtp5.lora_A", "dmtp5.lora_B", "dmtp5.W_tree",
-                "dmtp5.conf_head.weight", "dmtp5.conf_head.bias", "sq.e8p_tables",
-            };
-            for (const char* nm : kReq) {
-                if (!reader.find_trunk_tensor(nm)) {
-                    report.errors.push_back(std::string("DMTP5 pack missing trunk tensor '") + nm + "'");
-                }
-            }
-            auto key_u64 = [&](const char* k) -> uint64_t {
-                const JsonValue* v = manifest_root.get(k);
-                return v ? v->as_u64(UINT64_MAX) : UINT64_MAX;
-            };
-            const uint64_t hot = key_u64("hot_mxfp4_experts");
-            const uint64_t cold = key_u64("cold_s2_e8p_experts");
-            const JsonValue* hot_ids = manifest_root.get("hot_expert_ids");
-            const auto& exps = reader.experts();
-            if (hot == UINT64_MAX || cold == UINT64_MAX || !hot_ids || hot_ids->type != JsonValue::Arr ||
-                hot + cold != exps.size() || hot_ids->a.size() != hot) {
-                report.errors.push_back("DMTP5 manifest hot/cold expert counts do not add up to the directory (" +
-                                        std::to_string(exps.size()) + " entries)");
-            } else {
-                std::vector<uint8_t> is_hot(exps.size(), 0u);
-                for (const auto& v : hot_ids->a) {
-                    const uint64_t id = v.as_u64(UINT64_MAX);
-                    if (id < is_hot.size()) is_hot[id] = 1u;
-                }
-                for (size_t i = 0u; i < exps.size(); ++i) {
-                    const uint8_t want = is_hot[exps[i].expert_id] ? CODEC_MXFP4 : CODEC_S2_E8P;
-                    if (exps[i].w1_code_id != want || exps[i].w2_code_id != want) {
-                        report.errors.push_back("DMTP5 expert " + std::to_string(exps[i].expert_id) +
-                                                " codec does not match its hot/cold class");
-                        break;
-                    }
-                }
-            }
-            // Section 2 is a bare float32[n_experts] MTP routing prior (sums to 1).
-            const auto& prior = reader.expert_p_hit();
-            double sum = 0.0;
-            bool   bad = prior.size() != exps.size();
-            for (float p : prior) {
-                if (!std::isfinite(p) || p < 0.0f || p > 1.0f) bad = true;
-                sum += p;
-            }
-            if (bad || std::fabs(sum - 1.0) > 1e-3) {
-                report.errors.push_back("DMTP5 Section 2 routing prior is not a float32[" +
-                                        std::to_string(exps.size()) + "] distribution (sum=" +
-                                        std::to_string(sum) + ")");
-            }
-        }
-    } else if (report.profile == 3u) {
-        // VisionShard (`nemochonk_vision_v31` fixtures, `nemochonk_pixtral_vision_30l` real)
-        if (real_pack) {
-            const JsonValue* nl = manifest_root.get("num_hidden_layers");
-            std::vector<uint32_t> lids;
-            const std::string pre = "vision_encoder.transformer.layers.";
-            for (const auto& t : reader.trunk_tensors()) {
-                if (t.name.rfind(pre, 0) != 0) continue;
-                const uint32_t lid = static_cast<uint32_t>(std::strtoul(t.name.c_str() + pre.size(), nullptr, 10));
-                if (std::find(lids.begin(), lids.end(), lid) == lids.end()) lids.push_back(lid);
-            }
-            if (!nl || nl->as_u64(0) != lids.size()) {
-                report.errors.push_back("Vision num_hidden_layers=" + std::to_string(nl ? nl->as_u64(0) : 0ull) +
-                                        " but Section 1 holds " + std::to_string(lids.size()) + " encoder layers");
-            }
-        }
-        if (sec1_len == 0ull) {
-            report.errors.push_back("VisionShard missing non-empty Section 1 payload");
-        } else {
-            size_t vision_tensor_count = reader.trunk_tensors().size();
-            if (vision_tensor_count == 0u) {
-                const JsonValue* alt = manifest_root.get("tensors");
-                if (alt && alt->type == JsonValue::Arr) {
-                    vision_tensor_count = alt->a.size();
-                    for (const auto& item : alt->a) {
-                        if (item.type != JsonValue::Obj) continue;
-                        const JsonValue* off_v = item.get("offset");
-                        const JsonValue* byt_v = item.get("bytes");
-                        if (!off_v || !byt_v || off_v->i64 < 0 || byt_v->i64 <= 0) {
-                            report.errors.push_back("VisionShard tensor entry has invalid offset/bytes");
-                            break;
-                        }
-                        const uint64_t off = static_cast<uint64_t>(off_v->i64);
-                        const uint64_t byt = static_cast<uint64_t>(byt_v->i64);
-                        if (off > sec1_len || byt > (sec1_len - off)) {
-                            report.errors.push_back("VisionShard tensor exceeds Section 1 bounds");
-                            break;
-                        }
-                    }
-                }
-            }
-            if (vision_tensor_count == 0u) {
-                report.errors.push_back("VisionShard Section 0 manifest declares 0 tensors");
-            }
-        }
-    } else if (report.profile == 4u) {
-        // DrafterShard (`nemochonk_dmtp5_v31`)
-        if (sec1_len == 0ull) {
-            report.errors.push_back("DrafterShard missing non-empty Section 1");
-        }
-        if (sec2_len == 0ull) {
-            report.errors.push_back("DrafterShard missing non-empty Section 2");
-        }
-
-        const TrunkTensorMeta* hdr_m = reader.find_trunk_tensor("dmtp5.header");
-        const TrunkTensorMeta* la_m  = reader.find_trunk_tensor("dmtp5.lora_A");
-        const TrunkTensorMeta* lb_m  = reader.find_trunk_tensor("dmtp5.lora_B");
-        const TrunkTensorMeta* lt_m  = reader.find_trunk_tensor("dmtp5.litetree_proj");
-        if (!hdr_m) report.errors.push_back("DrafterShard missing required 'dmtp5.header' in Section 1");
-        if (!la_m)  report.errors.push_back("DrafterShard missing required 'dmtp5.lora_A' in Section 1");
-        if (!lb_m)  report.errors.push_back("DrafterShard missing required 'dmtp5.lora_B' in Section 1");
-        if (!lt_m)  report.errors.push_back("DrafterShard missing required 'dmtp5.litetree_proj' in Section 1");
-
-        DMTP5Header d5{};
-        bool have_d5 = false;
-        if (hdr_m) {
-            if (hdr_m->bytes != sizeof(DMTP5Header)) {
-                report.errors.push_back(
-                    "DrafterShard 'dmtp5.header' must be 64 bytes (got " +
-                    std::to_string(hdr_m->bytes) + ")");
-            } else {
-                std::vector<uint8_t> d5_raw;
-                if (!reader.read_trunk_tensor_bytes("dmtp5.header", d5_raw, err)) {
-                    report.errors.push_back(err);
-                } else {
-                    std::memcpy(&d5, d5_raw.data(), sizeof(DMTP5Header));
-                    have_d5 = true;
-                    if (std::memcmp(d5.magic, kDmtp5Magic, sizeof(kDmtp5Magic)) != 0) {
-                        report.errors.push_back("DrafterShard 'dmtp5.header' magic != DMTP5V31");
-                    }
-                    if (d5.version != 310u) {
-                        report.errors.push_back(
-                            "DrafterShard 'dmtp5.header' version=" + std::to_string(d5.version) +
-                            " (expected 310)");
-                    }
-                    if (d5.num_continuation_slots == 0u || d5.lora_rank == 0u ||
-                        d5.screen_vocab_size == 0u || d5.litetree_proj_dim == 0u) {
-                        report.errors.push_back("DrafterShard 'dmtp5.header' has zero dimension field");
-                    }
-                    if (report.vocab_size == 0u) {
-                        report.vocab_size = d5.screen_vocab_size;
-                    }
-                }
-            }
-        }
-
-        const Section2BlobMeta* scr_m = reader.find_section2_blob("dmtp5.screen_head.weight");
-        if (!scr_m) {
-            report.errors.push_back("DrafterShard missing required 'dmtp5.screen_head.weight' in Section 2");
-        } else {
-            if (scr_m->code_id != CODEC_MXFP4) {
-                report.errors.push_back(
-                    "DrafterShard 'dmtp5.screen_head.weight' must use CODEC_MXFP4 (got " +
-                    std::to_string(scr_m->code_id) + ")");
-            } else {
-                report.codec_histogram["MXFP4"] += 1ull;
-            }
-            if (scr_m->rows == 0u || scr_m->cols == 0u || (scr_m->cols % kMxfp4BlockWeights) != 0u) {
-                report.errors.push_back("DrafterShard 'dmtp5.screen_head.weight' has invalid MXFP4 shape");
-            } else if (scr_m->bytes != encoded_matrix_bytes(scr_m->rows, scr_m->cols, CODEC_MXFP4)) {
-                report.errors.push_back("DrafterShard 'dmtp5.screen_head.weight' byte length mismatches MXFP4 shape");
-            }
-            if (have_d5 && scr_m->rows != d5.screen_vocab_size) {
-                report.errors.push_back(
-                    "DrafterShard 'dmtp5.screen_head.weight' rows=" + std::to_string(scr_m->rows) +
-                    " mismatches dmtp5.screen_vocab_size=" + std::to_string(d5.screen_vocab_size));
             }
         }
     }

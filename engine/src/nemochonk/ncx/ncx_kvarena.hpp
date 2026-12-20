@@ -116,14 +116,6 @@ public:
         for (const auto& r : regions_) t += r.reserved;
         return t;
     }
-    // bytes the arena needs for `tokens` tokens (what ensure(tokens) would have mapped)
-    size_t bytes_for(size_t tokens) const {
-        size_t t = 0;
-        for (const auto& r : regions_) t += round_up(tokens * r.bytes_per_token);
-        return t;
-    }
-    size_t tokens_max() const { return max_tokens_; }
-
 private:
     size_t round_up(size_t n) const { return (n + gran_ - 1) / gran_ * gran_; }
     int dev_ = 0;

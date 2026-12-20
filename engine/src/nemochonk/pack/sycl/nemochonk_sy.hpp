@@ -206,27 +206,4 @@ void sy_dsa_sparse_mqa_forward(const float* Q, const uint8_t* kv_cache, const in
                                float* out_ctx, int N, int k_sel, int row_stride, int kv_fmt,
                                float attn_scale, cudaStream_t s);
 
-void sy_lm_head_bitplane_pass1_pass2(const uint8_t* W_hi, const uint8_t* W_lo,
-                                     const float* row_scale, const float* lo_scale,
-                                     const float* cs_err_norm, const float* x,
-                                     float x_l2_norm, float tau_bound, int* surv_ids,
-                                     float* surv_hi, uint32_t* surv_count, float* out_logits,
-                                     int V, int D, int max_surv, cudaStream_t s);
-
-void sy_dmtp5_lora_screen_verify_commit(const float* h_anchor, const float* emb_toks,
-                                        const float* lora_A, const float* lora_B,
-                                        const float* base_proj, float* h_draft_out,
-                                        const uint8_t* W_e2m1, const uint8_t* W_ue8m0,
-                                        const float* dyn_rows, float* screen_logits,
-                                        float* S_anchor, const float* q_node, const float* k_node,
-                                        const float* v_node, const float* decay_node,
-                                        const float* beta_node, sycl::half* ring_k, sycl::half* ring_d,
-                                        float* ring_decay, float* o_verify,
-                                        int* rec_out_64b, const int* draft_ids, const int* tree_parents,
-                                        const float* target_tv, const int* target_ti,
-                                        const float* draft_qp, int D, int M_slots, int lora_rank,
-                                        float lora_scale, int screen_vocab, int dyn_count,
-                                        int n_nodes, int H, int dk, int dv, int K_topk,
-                                        float temp, uint64_t seed, cudaStream_t s);
-
 } // namespace strata::nemochonk::sy

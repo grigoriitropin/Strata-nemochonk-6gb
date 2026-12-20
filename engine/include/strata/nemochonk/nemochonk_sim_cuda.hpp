@@ -2,18 +2,17 @@
 // =============================================================================
 // engine/include/strata/nemochonk/nemochonk_sim_cuda.hpp
 //
-// Dual-mode Strata GPU Runtime, Graph-Capture / Conditional-Graph Abstraction,
+// Dual-mode Strata GPU Runtime, Graph-Capture / Replay Abstraction,
 // Multi-Stream Fork/Join, Hardware PDL/dp4a Intrinsics, and 2 MiB-Granule VMM
 // Simulator for `NemoChonk-Nano-95B-A7B`.
 //
 // Modes:
 //   1. Real CUDA / HIP (`(defined(__CUDACC__) || defined(__HIPCC__)) && !defined(NEMOCHONK_SIM_GPU)`)
-//      Wraps native streams, events, graphs, CUDA 12.4+ conditional `IF` nodes
-//      (with segmented host-assisted graph fallback on older CUDA / HIP),
-//      Hopper+ PDL (`griddepcontrol`), Pascal+ `dp4a`, and 2 MiB VMM.
+//      Wraps native streams, events, graphs, Hopper+ PDL (`griddepcontrol`),
+//      Pascal+ `dp4a`, and 2 MiB VMM.
 //   2. Deterministic C++20 Sim-GPU (`NEMOCHONK_SIM_GPU` or standard host C++20)
-//      Zero-dependency topological DAG graph capture + dynamic conditional `IF`
-//      replay + multi-stream fork/join + POSIX/Win32 2 MiB-granule `VmmArena`.
+//      Zero-dependency topological DAG graph capture + replay + multi-stream
+//      fork/join + POSIX/Win32 2 MiB-granule `VmmArena`.
 // =============================================================================
 
 #include "nemochonk_abi.hpp"
@@ -48,15 +47,8 @@
 #define NEMOCHONK_REAL_GPU 0
 #endif
 #if !NEMOCHONK_REAL_GPU || defined(NEMOCHONK_HIP_BACKEND)
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
 #include <sys/mman.h>
 #include <unistd.h>
-#endif
 #endif
 
 namespace strata::nemochonk::gpu {
@@ -139,7 +131,7 @@ STRATA_GPU_HD int32_t dp4a_su32(int32_t a_s8x4, uint32_t b_u8x4, int32_t c) noex
 }
 
 // -----------------------------------------------------------------------------
-// 2. Conditional Graph Handle & Execution Statistics
+// 2. Execution Statistics
 // -----------------------------------------------------------------------------
 // Real-GPU proof counters: device kernel launches that completed (and host fallbacks
 // taken after a device failure). Always 0 in the simulator build.
@@ -152,52 +144,15 @@ inline uint64_t device_kernel_launches() noexcept { return g_device_kernel_launc
 inline uint64_t device_fallbacks() noexcept { return g_device_fallbacks.load(std::memory_order_relaxed); }
 
 struct GraphStats {
-    uint64_t graph_launches            = 0;
-    uint64_t executed_nodes            = 0;
-    uint64_t skipped_conditional_nodes = 0;
+    uint64_t graph_launches = 0;
+    uint64_t executed_nodes = 0;
 };
-
-struct CondHandle {
-    std::atomic<uint32_t> value{1u};
-#if NEMOCHONK_REAL_GPU && defined(NEMOCHONK_CUDA_BACKEND) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-    cudaGraphConditionalHandle native_handle{};
-    bool has_native_handle = false;
-#endif
-
-    CondHandle() = default;
-    explicit CondHandle(uint32_t initial) noexcept : value(initial) {}
-    CondHandle(const CondHandle&) = delete;
-    CondHandle& operator=(const CondHandle&) = delete;
-
-    void set(uint32_t v) noexcept {
-        value.store(v, std::memory_order_release);
-    }
-
-    uint32_t get() const noexcept {
-        return value.load(std::memory_order_acquire);
-    }
-
-    explicit operator uint32_t() const noexcept {
-        return get();
-    }
-};
-
-#if NEMOCHONK_REAL_GPU && defined(NEMOCHONK_CUDA_BACKEND) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-__device__ __forceinline__ void set_conditional_device(cudaGraphConditionalHandle handle, uint32_t val) noexcept {
-#if defined(__CUDA_ARCH__)
-    cudaGraphSetConditional(handle, val);
-#else
-    (void)handle;
-    (void)val;
-#endif
-}
-#endif
 
 // -----------------------------------------------------------------------------
 // 3. Real GPU Runtime vs Deterministic Sim-GPU Runtime
 // -----------------------------------------------------------------------------
 
-// Real GPU mode (CUDA / HIP) keeps the same host-op DAG capture / conditional replay
+// Real GPU mode (CUDA / HIP) keeps the same host-op DAG capture / replay
 // machinery as the simulator (ops enqueued through `Stream::enqueue` are host lambdas
 // that may themselves launch device kernels), and adds a native stream + native event:
 //   * eager `enqueue`: synchronize the native stream, then run the op on the calling
@@ -254,18 +209,10 @@ namespace detail {
 struct SimGraphFrame;
 
 struct SimNode {
-    enum class Kind : uint8_t {
-        KernelOp      = 0,
-        ConditionalIf = 1,
-    };
-
-    uint32_t                  id = 0;
-    Kind                      kind = Kind::KernelOp;
-    std::vector<uint32_t>     deps;
-    std::function<void()>     op;
-    CondHandle*               cond_handle = nullptr;
-    std::unique_ptr<SimGraphFrame> body_frame;
-    uint64_t                  leaf_op_count = 0; // Precomputed count of KernelOps inside `body_frame`
+    uint32_t              id = 0;
+    std::vector<uint32_t> deps;
+    std::function<void()> op;
+    uint64_t              leaf_op_count = 1u;
 };
 
 struct SimGraphFrame {
@@ -277,21 +224,9 @@ struct SimGraphFrame {
     uint32_t add_kernel_node(std::function<void()> fn, const std::vector<uint32_t>& deps) {
         SimNode n{};
         n.id   = static_cast<uint32_t>(nodes.size());
-        n.kind = SimNode::Kind::KernelOp;
         n.deps = deps;
         n.op   = std::move(fn);
         n.leaf_op_count = 1u;
-        nodes.push_back(std::move(n));
-        return static_cast<uint32_t>(nodes.size() - 1u);
-    }
-
-    uint32_t add_cond_node(CondHandle* h, const std::vector<uint32_t>& deps) {
-        SimNode n{};
-        n.id          = static_cast<uint32_t>(nodes.size());
-        n.kind        = SimNode::Kind::ConditionalIf;
-        n.deps        = deps;
-        n.cond_handle = h;
-        n.body_frame  = std::make_unique<SimGraphFrame>();
         nodes.push_back(std::move(n));
         return static_cast<uint32_t>(nodes.size() - 1u);
     }
@@ -303,16 +238,8 @@ struct SimGraphFrame {
         total_leaf_ops = 0u;
 
         for (size_t i = 0; i < N; ++i) {
-            if (nodes[i].kind == SimNode::Kind::ConditionalIf && nodes[i].body_frame) {
-                if (!nodes[i].body_frame->compute_topo_and_counts()) {
-                    return false;
-                }
-                nodes[i].leaf_op_count = nodes[i].body_frame->total_leaf_ops;
-                total_leaf_ops += nodes[i].leaf_op_count;
-            } else {
-                nodes[i].leaf_op_count = 1u;
-                total_leaf_ops += 1u;
-            }
+            nodes[i].leaf_op_count = 1u;
+            total_leaf_ops += 1u;
             // Deduplicate deps deterministically
             std::vector<uint32_t> uniq = nodes[i].deps;
             std::sort(uniq.begin(), uniq.end());
@@ -353,35 +280,17 @@ struct SimGraphFrame {
     void execute(GraphStats& stats) const {
         for (uint32_t idx : topo_order) {
             const SimNode& n = nodes[idx];
-            if (n.kind == SimNode::Kind::KernelOp) {
-                if (n.op) {
-                    n.op();
-                }
-                ++stats.executed_nodes;
-            } else {
-                const uint32_t cond_val = (n.cond_handle != nullptr) ? n.cond_handle->get() : 0u;
-                if (cond_val != 0u) {
-                    if (n.body_frame) {
-                        n.body_frame->execute(stats);
-                    }
-                } else {
-                    stats.skipped_conditional_nodes += n.leaf_op_count;
-                }
+            if (n.op) {
+                n.op();
             }
+            ++stats.executed_nodes;
         }
     }
-};
-
-struct CondStackEntry {
-    SimGraphFrame* parent_frame = nullptr;
-    uint32_t       cond_node_id = 0;
-    int32_t        saved_last_node = -1;
 };
 
 struct CaptureSession {
     std::shared_ptr<SimGraphFrame> root = std::make_shared<SimGraphFrame>();
     SimGraphFrame*                 active_frame = nullptr;
-    std::vector<CondStackEntry>    cond_stack;
     bool                           invalid = false;
     std::vector<Stream*>           joined_streams;
 
@@ -544,36 +453,6 @@ public:
         pending_deps_.clear();
     }
 
-    void begin_conditional_if(CondHandle* h) {
-        if (capture_ == nullptr || capture_->invalid || capture_->active_frame == nullptr) {
-            if (capture_) capture_->invalid = true;
-            return;
-        }
-        std::vector<uint32_t> deps = collect_deps();
-        const uint32_t nid = capture_->active_frame->add_cond_node(h, deps);
-        detail::SimGraphFrame* child_frame = capture_->active_frame->nodes[nid].body_frame.get();
-        capture_->cond_stack.push_back(detail::CondStackEntry{
-            capture_->active_frame,
-            nid,
-            last_node_id_
-        });
-        capture_->active_frame = child_frame;
-        last_node_id_ = -1;
-        pending_deps_.clear();
-    }
-
-    void end_conditional_if() {
-        if (capture_ == nullptr || capture_->cond_stack.empty()) {
-            if (capture_) capture_->invalid = true;
-            return;
-        }
-        const detail::CondStackEntry top = capture_->cond_stack.back();
-        capture_->cond_stack.pop_back();
-        capture_->active_frame = top.parent_frame;
-        last_node_id_ = static_cast<int32_t>(top.cond_node_id);
-        pending_deps_.clear();
-    }
-
     CapturedGraph end_capture() {
         CapturedGraph out;
         if (capture_ == nullptr) {
@@ -594,7 +473,7 @@ public:
         pending_deps_.clear();
         is_root_owner_ = false;
 
-        if (!sess->cond_stack.empty() || sess->invalid) {
+        if (sess->invalid) {
             return out;
         }
         if (!sess->root->compute_topo_and_counts()) {
@@ -622,13 +501,11 @@ public:
 #endif
         exec.root_->execute(delta);
 
-        exec.stats_.graph_launches            += delta.graph_launches;
-        exec.stats_.executed_nodes            += delta.executed_nodes;
-        exec.stats_.skipped_conditional_nodes += delta.skipped_conditional_nodes;
+        exec.stats_.graph_launches += delta.graph_launches;
+        exec.stats_.executed_nodes += delta.executed_nodes;
 
-        stream_stats_.graph_launches            += delta.graph_launches;
-        stream_stats_.executed_nodes            += delta.executed_nodes;
-        stream_stats_.skipped_conditional_nodes += delta.skipped_conditional_nodes;
+        stream_stats_.graph_launches += delta.graph_launches;
+        stream_stats_.executed_nodes += delta.executed_nodes;
     }
 
     const GraphStats& stats() const noexcept { return stream_stats_; }
@@ -716,10 +593,6 @@ public:
         const uint64_t n_gran = (total_bytes + granule_bytes_ - 1ull) / granule_bytes_;
         const uint64_t res_bytes = n_gran * granule_bytes_;
 
-#if defined(_WIN32)
-        void* p = ::VirtualAlloc(nullptr, static_cast<SIZE_T>(res_bytes), MEM_RESERVE, PAGE_NOACCESS);
-        if (p == nullptr) return false;
-#else
         void* p = ::mmap(
             nullptr,
             static_cast<size_t>(res_bytes),
@@ -729,7 +602,6 @@ public:
             0
         );
         if (p == MAP_FAILED) return false;
-#endif
 
         base_ = static_cast<uint8_t*>(p);
         reserved_bytes_ = res_bytes;
@@ -740,11 +612,7 @@ public:
 
     void release() noexcept {
         if (base_ != nullptr && reserved_bytes_ > 0u) {
-#if defined(_WIN32)
-            ::VirtualFree(base_, 0, MEM_RELEASE);
-#else
             ::munmap(base_, static_cast<size_t>(reserved_bytes_));
-#endif
         }
         base_ = nullptr;
         reserved_bytes_ = 0u;
@@ -757,10 +625,6 @@ public:
         if (mapped_granules_[static_cast<size_t>(granule_idx)] != 0u) return true;
 
         uint8_t* addr = base_ + granule_idx * granule_bytes_;
-#if defined(_WIN32)
-        void* p = ::VirtualAlloc(addr, static_cast<SIZE_T>(granule_bytes_), MEM_COMMIT, PAGE_READWRITE);
-        if (p == nullptr) return false;
-#else
         void* p = ::mmap(
             addr,
             static_cast<size_t>(granule_bytes_),
@@ -770,7 +634,6 @@ public:
             0
         );
         if (p == MAP_FAILED) return false;
-#endif
         mapped_granules_[static_cast<size_t>(granule_idx)] = 1u;
         ++mapped_count_;
         return true;
@@ -781,11 +644,6 @@ public:
         if (mapped_granules_[static_cast<size_t>(granule_idx)] == 0u) return true;
 
         uint8_t* addr = base_ + granule_idx * granule_bytes_;
-#if defined(_WIN32)
-        if (!::VirtualFree(addr, static_cast<SIZE_T>(granule_bytes_), MEM_DECOMMIT)) {
-            return false;
-        }
-#else
         void* p = ::mmap(
             addr,
             static_cast<size_t>(granule_bytes_),
@@ -795,7 +653,6 @@ public:
             0
         );
         if (p == MAP_FAILED) return false;
-#endif
         mapped_granules_[static_cast<size_t>(granule_idx)] = 0u;
         --mapped_count_;
         return true;

@@ -10,9 +10,9 @@
 //      Two-Stage Lightning Indexer (provably 0 false negatives, exact Top-K
 //      and tie-break parity vs full brute-force scan)
 //   3. `BlackwellMxfp4BlockScaleGemm`: Blackwell (`sm_100/120/121`) Native
-//      Block-Scaled `MXFP4 (E2M1+UE8M0) x MXFP8 (E4M3+UE8M0)` Prefill Kernel,
-//      Hopper (`sm_90a`) TMA Ping-Pong Staging, and Automatic `0.0`-ULP
-//      `2 * E2M1` INT8 Isomorphism Fallback (`M < 16` or pre-Blackwell)
+//      Block-Scaled `MXFP4 (E2M1+UE8M0) x MXFP8 (E4M3+UE8M0)` Prefill Kernel
+//      and Automatic `0.0`-ULP `2 * E2M1` INT8 Isomorphism Fallback
+//      (`M < 16` or pre-Blackwell)
 // =============================================================================
 
 #include "strata/nemochonk/nemochonk_abi.hpp"
@@ -262,18 +262,16 @@ private:
 
 // -----------------------------------------------------------------------------
 // 3. Blackwell (`sm_100/120/121`) Native Block-Scaled `MXFP4` GEMM
-//    + Hopper (`sm_90a`) TMA Ping-Pong + `2 * E2M1` INT8 Isomorphism Fallback
+//    + `2 * E2M1` INT8 Isomorphism Fallback
 // -----------------------------------------------------------------------------
 enum class GemmExecPath : uint8_t {
     BlackwellMxfp4BlockScale = 0, // M >= 16 on Blackwell/DGX Spark/SimGpu: MXFP4 (E2M1+UE8M0) x MXFP8 (E4M3+UE8M0)
-    HopperTmaPingPongInt8    = 1, // Hopper sm_90a TMA async-bulk ping-pong + 2*E2M1 INT8 isomorphism
-    Int8Isomorphism2xE2m1    = 2, // M < 16 or pre-Blackwell: 0.0-ULP 2*E2M1 INT8 isomorphism + Q8_1
+    Int8Isomorphism2xE2m1    = 1, // M < 16 or pre-Blackwell: 0.0-ULP 2*E2M1 INT8 isomorphism + Q8_1
 };
 
 struct BlackwellGemmOptions {
     TargetArchFamily target_arch              = TargetArchFamily::CudaBlackwellSm100_120;
     uint32_t         m_blackwell_threshold    = 16u;
-    bool             enable_hopper_tma_pingpong = true;
 };
 
 struct BlackwellGemmTelemetry {
@@ -282,13 +280,11 @@ struct BlackwellGemmTelemetry {
     uint32_t     N                 = 0u;
     uint32_t     K                 = 0u;
     uint32_t     k_blocks_32       = 0u;
-    bool         used_tma_pingpong = false;
 };
 
 class BlackwellMxfp4BlockScaleGemm {
 public:
     static bool arch_supports_mxf4_block_scale(TargetArchFamily arch) noexcept;
-    static bool arch_supports_tma_pingpong(TargetArchFamily arch) noexcept;
 
     // Quantize activations `A [M, K]` into OCP MXFP8 (`E4M3 [M, K]` + `UE8M0 [M, K / 32]`).
     static void quantize_activations_mxfp8_ue8m0(

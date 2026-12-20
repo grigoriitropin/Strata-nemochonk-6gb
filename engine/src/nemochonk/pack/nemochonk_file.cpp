@@ -23,7 +23,7 @@
 #include <sstream>
 #include <stdexcept>
 
-#if defined(__unix__) || defined(__APPLE__)
+#if defined(__unix__)
 #include <unistd.h>
 #endif
 
@@ -49,15 +49,6 @@ uint64_t query_file_size(std::FILE* fp) noexcept {
     if (!fp) {
         return 0;
     }
-#if defined(_WIN32)
-    const __int64 cur = _ftelli64(fp);
-    if (cur < 0 || _fseeki64(fp, 0, SEEK_END) != 0) {
-        return 0;
-    }
-    const __int64 end = _ftelli64(fp);
-    _fseeki64(fp, cur, SEEK_SET);
-    return (end > 0) ? static_cast<uint64_t>(end) : 0;
-#else
     const off_t cur = ftello(fp);
     if (cur < 0 || fseeko(fp, 0, SEEK_END) != 0) {
         return 0;
@@ -65,7 +56,6 @@ uint64_t query_file_size(std::FILE* fp) noexcept {
     const off_t end = ftello(fp);
     fseeko(fp, cur, SEEK_SET);
     return (end > 0) ? static_cast<uint64_t>(end) : 0;
-#endif
 }
 
 bool read_part_exact(
@@ -83,7 +73,7 @@ bool read_part_exact(
     if (bytes == 0u) {
         return true;
     }
-#if defined(__unix__) || defined(__APPLE__)
+#if defined(__unix__)
     (void)mu;
     const int fd = fileno(fp);
     uint8_t* out = static_cast<uint8_t*>(dst);
@@ -106,11 +96,7 @@ bool read_part_exact(
     return true;
 #else
     std::lock_guard<std::mutex> lk(mu);
-#if defined(_WIN32)
-    if (_fseeki64(fp, static_cast<__int64>(offset), SEEK_SET) != 0) {
-#else
     if (fseeko(fp, static_cast<off_t>(offset), SEEK_SET) != 0) {
-#endif
         err = "Seek failed at offset " + std::to_string(offset);
         return false;
     }
@@ -134,6 +120,11 @@ bool validate_header_frame(
     }
     if (hdr.num_sections != 6u) {
         err = "Unexpected .strata num_sections=" + std::to_string(hdr.num_sections) + " in '" + path + "'";
+        return false;
+    }
+    if (hdr.profile != 0u && hdr.profile != 1u) {
+        err = "Unsupported .strata profile=" + std::to_string(hdr.profile) +
+              " (expected 0=TieredCore, 1=UnifiedCore) in '" + path + "'";
         return false;
     }
     if (hdr.tile_layout_id >= 4096u) {
@@ -548,8 +539,8 @@ void parse_shape_full(const JsonValue* shp, std::vector<uint64_t>& out) {
     }
 }
 
-// Splits `layers.<lid>.<suffix>` / `model.layers.<lid>.<suffix>` / `mtp_layers.<lid>.<suffix>`.
-// `stem_out` is "layers" or "mtp_layers" (the `model.` prefix is dropped).
+// Splits `layers.<lid>.<suffix>` / `model.layers.<lid>.<suffix>`.
+// `stem_out` is "layers" (the `model.` prefix is dropped).
 bool split_layer_tensor_name(
     const std::string& name,
     std::string&       stem_out,
@@ -564,9 +555,6 @@ bool split_layer_tensor_name(
     if (n.rfind("layers.", 0) == 0) {
         stem_out = "layers";
         pos = 7u;
-    } else if (n.rfind("mtp_layers.", 0) == 0) {
-        stem_out = "mtp_layers";
-        pos = 11u;
     } else {
         return false;
     }
@@ -826,7 +814,7 @@ bool extract_manifest_data(
             cfg.n_moe_layers = static_cast<uint32_t>(v2->as_u64(cfg.n_moe_layers));
             explicit_moe_counts_out = true;
         } else if (census.n_moe > 0u) {
-            // Real DMTP5 pack: no layer count key; one MoE layer (`mtp_layers.0.router_biases`).
+            // Pack without an explicit layer count key: the tensor census gives the MoE layer count.
             cfg.n_moe_layers = census.n_moe;
             if (census.n_experts > 0u) {
                 cfg.n_experts = census.n_experts;
@@ -859,8 +847,6 @@ bool extract_manifest_data(
         } else if (const JsonValue* v2 = find_key("expert_norm_absorbed_into_up_proj")) {
             cfg.expert_norm_absorbed = v2->as_bool(cfg.expert_norm_absorbed);
         }
-        cfg.screen_vocab_size = get_u32("screen_vocab_size", nullptr, cfg.screen_vocab_size);
-        cfg.draft_ctx_rows    = get_u32("draft_ctx_rows", nullptr, cfg.draft_ctx_rows);
 
         // Optional scaled-down block list for tiny test fixtures
         const JsonValue* all_lids = find_key("megatron_layer_ids");
@@ -1438,21 +1424,9 @@ bool NemoChonkPackReader::open(const std::string& path, std::string& err, bool m
         expert_p_hit_.assign(experts_.size(), 0.0f);
         const uint64_t need = static_cast<uint64_t>(experts_.size()) * sizeof(float);
         const Section2BlobMeta* prior = find_section2_blob("strp_prior_f32");
-        const bool dmtp5_raw_prior =
-            prior == nullptr && section2_blobs_.empty() &&
-            cfg_.arch.size() > 6u && cfg_.arch.compare(cfg_.arch.size() - 6u, 6u, "_dmtp5") == 0 &&
-            header_.sections[2].byte_length >= need;
         if (prior != nullptr && prior->bytes == need) {
             std::string tmp_err;
             if (!read_section_range(2u, prior->offset, expert_p_hit_.data(), static_cast<size_t>(need), tmp_err)) {
-                err = tmp_err;
-                close();
-                return false;
-            }
-        } else if (dmtp5_raw_prior) {
-            // Real DMTP5 pack: Section 2 is a bare float32[512] MTP routing prior (no layout key).
-            std::string tmp_err;
-            if (!read_section_range(2u, 0ull, expert_p_hit_.data(), static_cast<size_t>(need), tmp_err)) {
                 err = tmp_err;
                 close();
                 return false;
@@ -1736,7 +1710,7 @@ bool NemoChonkPackReader::read_expert_slab(
 
 namespace {
 
-// Real-pack Section 5 (packer `build_selfcheck_section_v31`, version 31; Vision uses 11):
+// Real-pack Section 5 (packer `build_selfcheck_section_v31`, version 31):
 //   [u32 json_len][JSON {"version","seed","x_offset","records":[{"code","code_id","sb_bytes",
 //   "n_elems","enc_offset","enc_bytes","dec_f16_offset","dot_f32","dot_fwht128"}]}][blob]
 // with all offsets relative to the blob start (4 + json_len). The blob holds each record's
@@ -2066,7 +2040,7 @@ DryRunMemoryPlan NemoChonkPackReader::compute_dry_run_gpu_plan(const DryRunPlanO
     DryRunMemoryPlan plan{};
     plan.total_experts = static_cast<uint32_t>(experts_.size());
 
-    // 1. Fixed VRAM footprint (Section 1 trunk + Section 2 lookahead/screen + GDP state + workspace)
+    // 1. Fixed VRAM footprint (Section 1 trunk + Section 2 residency prior + GDP state + workspace)
     uint64_t trunk_bytes = 0;
     for (const auto& t : trunk_tensors_) {
         trunk_bytes += t.bytes;
@@ -2097,7 +2071,6 @@ DryRunMemoryPlan NemoChonkPackReader::compute_dry_run_gpu_plan(const DryRunPlanO
     const uint64_t gdp_state_bytes =
         static_cast<uint64_t>(cfg_.n_gdp_layers) * slots * (gdp_s_bytes + gdp_conv_bytes);
 
-    const uint64_t dmtp5_vram_bytes = opts.include_dmtp5 ? (300ull << 20) : 0ull;
     const uint64_t logits_scratch =
         static_cast<uint64_t>(cfg_.vocab_size) * sizeof(float) * slots;
     const uint64_t act_scratch =
@@ -2108,10 +2081,10 @@ DryRunMemoryPlan NemoChonkPackReader::compute_dry_run_gpu_plan(const DryRunPlanO
         : (model_bytes / 16ull);
 
     plan.fixed_vram_bytes =
-        trunk_bytes + sec2_bytes + gdp_state_bytes + dmtp5_vram_bytes + act_scratch + driver_headroom;
+        trunk_bytes + sec2_bytes + gdp_state_bytes + act_scratch + driver_headroom;
 
-    // 2. Per-token KV cache cost across all DSA layers (+1 mtp layer if DMTP5 active)
-    const uint32_t kv_layers = cfg_.n_dsa_layers + (opts.include_dmtp5 ? 1u : 0u);
+    // 2. Per-token KV cache cost across all DSA layers
+    const uint32_t kv_layers = cfg_.n_dsa_layers;
     const uint64_t bpt_fp8 = static_cast<uint64_t>(kv_layers) *
         dsa_layer_bytes_per_token(KvCacheFormat::FP8_E4M3, cfg_.dsa_head_dim, cfg_.dsa_idx_dim);
     const uint64_t bpt_k8v4 = static_cast<uint64_t>(kv_layers) *
@@ -2206,7 +2179,6 @@ DryRunMemoryPlan NemoChonkPackReader::compute_dry_run_gpu_plan(
     uint64_t      requested_context,
     KvCacheFormat kv_format,
     uint32_t      running_slots,
-    bool          include_dmtp5,
     bool          unified_memory
 ) const {
     DryRunPlanOptions opts{};
@@ -2215,7 +2187,6 @@ DryRunMemoryPlan NemoChonkPackReader::compute_dry_run_gpu_plan(
     opts.requested_context = requested_context;
     opts.kv_format         = kv_format;
     opts.running_slots     = running_slots;
-    opts.include_dmtp5     = include_dmtp5;
     opts.unified_memory    = unified_memory;
     return compute_dry_run_gpu_plan(opts);
 }

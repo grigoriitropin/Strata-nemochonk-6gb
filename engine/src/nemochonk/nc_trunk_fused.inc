@@ -6,7 +6,7 @@
 //   nc_route_down_fused : wide read + RMSNorm of the shortcut stream, router logits (gate GEMV, f32) and the latent down projection (bf16) in one launch.
 //                         Each block recomputes the 3072-wide norm in shared memory (36 KB of streams from L2), then 8 warps do one weight row each.
 //   nc_rmsnorm_up_fused : RMSNorm(768, ones) of the combined expert output + the up projection to 3072.
-// T == 1 only (a verify window keeps the unfused kernels; its rows see the same arithmetic).
+// T == 1 only (multi-row batches keep the unfused kernels; their rows see the same arithmetic).
 
 __global__ void __launch_bounds__(256) k_route_down_fused(const float* __restrict__ streams, const float* __restrict__ read_param,
                                                           const __nv_bfloat16* __restrict__ norm_w, const __nv_bfloat16* __restrict__ Wg,

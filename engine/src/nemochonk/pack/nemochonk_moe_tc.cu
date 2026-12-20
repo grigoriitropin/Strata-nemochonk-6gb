@@ -34,31 +34,6 @@ namespace strata::nemochonk {
 #if (defined(__CUDACC__) || defined(__HIPCC__)) && !defined(NEMOCHONK_SIM_GPU)
 namespace dev {
 
-__device__ __forceinline__ void fwht128_warp(float v[4], int lane) noexcept {
-    constexpr float kInvSqrt128 = 0.08838834764831845f;
-    const float a0 = v[0] + v[1], a1 = v[0] - v[1];
-    const float a2 = v[2] + v[3], a3 = v[2] - v[3];
-    v[0] = a0 + a2;
-    v[1] = a1 + a3;
-    v[2] = a0 - a2;
-    v[3] = a1 - a3;
-#pragma unroll
-    for (int mask = 1; mask <= 16; mask <<= 1) {
-        const bool upper = (lane & mask) != 0;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-#if defined(__HIP_DEVICE_COMPILE__)
-            const float peer = __shfl_xor(v[i], mask);
-#else
-            const float peer = __shfl_xor_sync(0xFFFFFFFFu, v[i], mask);
-#endif
-            v[i] = upper ? (peer - v[i]) : (v[i] + peer);
-        }
-    }
-#pragma unroll
-    for (int i = 0; i < 4; ++i) v[i] *= kInvSqrt128;
-}
-
 __global__ void wide_write_kernel(
     const float* __restrict__ streams_in,
     const float* __restrict__ update,

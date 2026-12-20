@@ -4,7 +4,6 @@
 #include "nc_engine.hpp"
 #include "nc_elastic.hpp"
 #include "nc_kernels.cuh"
-#include "nc_mmproj.hpp"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
 
@@ -305,7 +304,7 @@ static bool test_fp8_block32_linear() {
     double max_d1 = 0, norm1 = 0;
     for (int n = 0; n < N; ++n) { max_d1 = std::max(max_d1, (double)std::abs(g1[n] - ref[n])); norm1 += ref[n]*ref[n]; }
 
-    // M=6 GEMV path with scratch=nullptr (verifies --mtp-depth 5 never touches d_fp8_deq!)
+    // M=6 GEMV path with scratch=nullptr (never touches d_fp8_deq)
     nc_linear_f32(handle, da, W, dc, 6, nullptr, 0);
     cudaDeviceSynchronize();
     std::vector<float> g6(6 * N);
@@ -881,7 +880,7 @@ static bool test_fused_q8_epilogues() {
     nc_quant_bf16_to_act_img(d_in, d_q8_ref, 1, H, nullptr);
     ok &= compare("bf16_to_f32");
 
-    // Multi-token T=3 fused Q8_1 parity (MTP verify batching)
+    // Multi-token T=3 fused Q8_1 parity
     {
         const int Tm = 3;
         std::vector<float> h_st3((size_t)Tm * R * H), h_f3((size_t)Tm * H);
@@ -1415,25 +1414,22 @@ static bool test_router_topk_nonfinite_logits() {
 static bool test_prefix_kv_invalidation() {
     struct MockCheckpoint {
         int pos = 0;
-        int mtp_pos = 0;
         std::vector<int> tokens;
-        std::vector<int> mtp_tokens;
     };
     NcPrefixKvTracker tr;
     std::vector<MockCheckpoint> cps;
     bool ok = true;
 
-    // 1) Conv A prefills [10, 20, 30, 40] + MTP [20, 30, 40] and saves CP_A (pos=4, mtp_pos=3)
+    // 1) Conv A prefills [10, 20, 30, 40] and saves CP_A (pos=4)
     const int seqA[4] = {10, 20, 30, 40};
     tr.on_trunk_write(0, seqA, 4, cps);
-    tr.on_mtp_write(0, seqA + 1, 3, false, cps);
-    cps.push_back({4, 3, {10, 20, 30, 40}, tr.mtp_kv_tokens});
+    cps.push_back({4, {10, 20, 30, 40}});
 
     // Conv B resets (cur_pos=0, physical KV NOT cleared!) and overwrites [99, 88, 77] -> CP_A MUST be invalidated!
     const int seqB[3] = {99, 88, 77};
     tr.on_trunk_write(0, seqB, 3, cps);
     const int seqA_next[5] = {10, 20, 30, 40, 50};
-    int match_after_B = tr.find_best_checkpoint_idx(seqA_next, 4, true, cps);
+    int match_after_B = tr.find_best_checkpoint_idx(seqA_next, 4, cps);
     if (!cps.empty() || match_after_B != -1) ok = false;
 
     // 2) Shared prefix [1, 2] -> save CP_P (pos=2), extend A [3, 4] -> save CP_A2 (pos=4),
@@ -1443,40 +1439,23 @@ static bool test_prefix_kv_invalidation() {
     const int pref[2] = {1, 2};
     const int extA[2] = {3, 4};
     tr.on_trunk_write(0, pref, 2, cps);
-    cps.push_back({2, 0, {1, 2}, {}});
+    cps.push_back({2, {1, 2}});
     tr.on_trunk_write(2, extA, 2, cps);
-    cps.push_back({4, 0, {1, 2, 3, 4}, {}});
+    cps.push_back({4, {1, 2, 3, 4}});
     const int extB[1] = {9};
     tr.on_trunk_write(2, extB, 1, cps);
     const int q_shared[3] = {1, 2, 7};
     const int q_oldA[5]   = {1, 2, 3, 4, 5};
-    int m_shared = tr.find_best_checkpoint_idx(q_shared, 2, false, cps);
-    int m_oldA   = tr.find_best_checkpoint_idx(q_oldA, 4, false, cps);
+    int m_shared = tr.find_best_checkpoint_idx(q_shared, 2, cps);
+    int m_oldA   = tr.find_best_checkpoint_idx(q_oldA, 4, cps);
     if (cps.size() != 1 || m_shared != 0 || m_oldA != 0 || cps[0].pos != 2) ok = false;
 
     // 3) Single-token overwrite at pos=0 invalidates CP at pos=2
     const int diff0[1] = {777};
     tr.on_trunk_write(0, diff0, 1, cps);
-    if (!cps.empty() || tr.find_best_checkpoint_idx(q_shared, 2, false, cps) != -1) ok = false;
+    if (!cps.empty() || tr.find_best_checkpoint_idx(q_shared, 2, cps) != -1) ok = false;
 
-    // 4) MTP speculative draft overwrite at mtp_pos=2 invalidates CP with mtp_pos=3 while keeping CP with mtp_pos=1
-    tr.clear();
-    cps.clear();
-    const int s4[4] = {5, 6, 7, 8};
-    tr.on_trunk_write(0, s4, 4, cps);
-    tr.on_mtp_write(0, s4 + 1, 3, false, cps);
-    cps.push_back({2, 1, {5, 6}, {6}});
-    cps.push_back({4, 3, {5, 6, 7, 8}, {6, 7, 8}});
-    const int draft1[1] = {8};
-    tr.on_mtp_write(2, draft1, 1, true, cps);
-    int m_mtp = tr.find_best_checkpoint_idx(s4, 3, true, cps);
-    if (cps.size() != 1 || m_mtp != 0 || cps[0].pos != 2) ok = false;
-
-    // 5) Non-token BF16 embedding write (nullptr) invalidates overlapping checkpoints
-    tr.on_trunk_write(1, nullptr, 1, cps);
-    if (!cps.empty()) ok = false;
-
-    std::printf("[PASS/CHECK] Prefix Checkpoint DSA/MTP KV Invalidation: %s\n", ok ? "OK" : "FAIL");
+    std::printf("[PASS/CHECK] Prefix Checkpoint DSA KV Invalidation: %s\n", ok ? "OK" : "FAIL");
     return ok;
 }
 
@@ -1832,37 +1811,6 @@ static bool test_mxfp4_tc_grouped_parity() {
     return cos_sim > 0.999;
 }
 
-static bool test_mmproj_gguf() {
-    NcMmprojEncoder enc;
-    std::vector<uint16_t> out;
-    int toks = 0;
-    std::string err;
-    if (enc.encode_rgb(nullptr, 0, 0, out, toks, err)) {
-        std::printf("[FAIL] mmproj encode_rgb should fail when unloaded\n");
-        return false;
-    }
-    const char* mp = std::getenv("STRATA_TEST_MMPROJ");
-    FILE* fp = (mp && mp[0]) ? std::fopen(mp, "rb") : nullptr;
-    if (!fp) {
-        std::printf("[PASS/CHECK] mmproj GGUF guard OK (STRATA_TEST_MMPROJ unset, skipped live encode)\n");
-        return true;
-    }
-    std::fclose(fp);
-    if (!enc.load(mp, 0, err)) {
-        std::printf("[FAIL] mmproj load failed: %s\n", err.c_str());
-        return false;
-    }
-    std::vector<uint8_t> rgb(56 * 56 * 3, 128);
-    if (!enc.encode_rgb(rgb.data(), 56, 56, out, toks, err)) {
-        std::printf("[FAIL] mmproj encode_rgb(56x56) failed: %s\n", err.c_str());
-        return false;
-    }
-    bool pass = (toks == 5 && (int)out.size() == 5 * 3072);
-    std::printf("[%s] mmproj GGUF Pixtral (56x56 -> %d vision tokens, dim=%d)\n",
-                pass ? "PASS/CHECK" : "FAIL", toks, enc.config().projection_dim);
-    return pass;
-}
-
 static bool test_dsa_indexer_tc_parity() {
     int cc_major = 0;
     cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
@@ -2017,59 +1965,6 @@ static bool test_auto_cpu_threads() {
 }
 
 // --peer-auto decision (no GPU needed): 2x RTX 3090, M.2 PCIe 4.0 x4 (~6.5 GB/s) vs Thunderbolt PCIe 3.0 x4 (~2.6 GB/s).
-// MTP verify rollback (nc_rollback_copy): each descriptor gets exactly its history slot `accepted`, for aligned
-// (uint4 path) and misaligned / odd-sized (byte path) buffers, every accepted index of a 6-slot history.
-static bool test_rollback_copy() {
-    const size_t sizes[4] = {4096, 1536, 1000, 786432};   // aligned, aligned, odd, the Nano SSM state
-    const size_t offs[4]  = {0, 0, 3, 0};                  // the third one starts misaligned
-    const int slots = 6;
-    std::vector<uint8_t*> d_dst(4, nullptr), d_hist(4, nullptr);
-    std::vector<NcRollbackDesc> descs(4);
-    size_t max_b = 0;
-    bool ok = true;
-    for (int i = 0; i < 4; ++i) {
-        ok = ok && cudaMalloc(&d_dst[i], sizes[i] + 16) == cudaSuccess && cudaMalloc(&d_hist[i], sizes[i] * slots + 16) == cudaSuccess;
-        if (!ok) break;
-        std::vector<uint8_t> h(sizes[i] * slots);
-        for (size_t k = 0; k < h.size(); ++k) h[k] = (uint8_t)((k * 131u + (size_t)i * 17u) ^ (k >> 9));
-        cudaMemcpy(d_hist[i] + offs[i], h.data(), h.size(), cudaMemcpyHostToDevice);
-        cudaMemset(d_dst[i], 0xA5, sizes[i] + 16);
-        descs[(size_t)i] = {d_dst[i] + offs[i], d_hist[i] + offs[i], (unsigned long long)sizes[i]};
-        max_b = std::max(max_b, sizes[i]);
-    }
-    NcRollbackDesc* d_desc = nullptr;
-    ok = ok && cudaMalloc(&d_desc, sizeof(NcRollbackDesc) * 4) == cudaSuccess &&
-         cudaMemcpy(d_desc, descs.data(), sizeof(NcRollbackDesc) * 4, cudaMemcpyHostToDevice) == cudaSuccess;
-    for (int acc = 0; ok && acc < slots; ++acc) {
-        nc_rollback_copy(d_desc, 4, acc, max_b, 0);
-        ok = cudaDeviceSynchronize() == cudaSuccess;
-        for (int i = 0; ok && i < 4; ++i) {
-            std::vector<uint8_t> got(sizes[i] + 16), want(sizes[i]);
-            cudaMemcpy(got.data(), d_dst[i], got.size(), cudaMemcpyDeviceToHost);
-            cudaMemcpy(want.data(), d_hist[i] + offs[i] + (size_t)acc * sizes[i], sizes[i], cudaMemcpyDeviceToHost);
-            ok = std::equal(want.begin(), want.end(), got.begin() + (ptrdiff_t)offs[i]);
-            for (size_t k = 0; ok && k < offs[i]; ++k) ok = got[k] == 0xA5;                       // nothing before
-            for (size_t k = offs[i] + sizes[i]; ok && k < got.size(); ++k) ok = got[k] == 0xA5;   // nothing after
-        }
-    }
-    for (int i = 0; i < 4; ++i) { if (d_dst[i]) cudaFree(d_dst[i]); if (d_hist[i]) cudaFree(d_hist[i]); }
-    if (d_desc) cudaFree(d_desc);
-    std::printf("[PASS/CHECK] MTP rollback copy kernel (4 descriptors incl. misaligned/odd size, accepted 0..5): %s\n",
-                ok ? "OK" : "FAIL");
-    return ok;
-}
-
-// MTP / --lookup drafts must fit one verify chunk (drafts + 1 <= max_chunk); --chunk 1 means plain decode.
-static bool test_max_verify_drafts() {
-    const int cases[][3] = {   // requested, max_chunk, expected
-        {3, 1, 0}, {5, 1, 0}, {3, 2, 1}, {3, 3, 2}, {3, 4, 3}, {5, 4, 3},
-        {2, 256, 2}, {5, 256, 5}, {0, 256, 0}, {-1, 4, 0}, {3, 0, 0}};
-    bool ok = true;
-    for (const auto& c : cases) ok = ok && nc_max_verify_drafts(c[0], c[1]) == c[2];
-    std::printf("[PASS/CHECK] MTP / lookup drafts clamped to one verify chunk (11 cases incl. --chunk 1): %s\n", ok ? "OK" : "FAIL");
-    return ok;
-}
-
 static bool test_peer_link_decision() {
     auto link = [](double gbs, double us, size_t mem = 24ull << 30, int sm = 86) {
         NcHostLink l; l.ok = true; l.h2d_gbs = gbs; l.d2h_small_us = us; l.total_mem = mem; l.sm_version = sm; return l;
@@ -2212,153 +2107,6 @@ static bool test_dsa_kv_quant_parity() {
     std::printf("[%s] DSA KV quant parity (dense: Q8_0 cos=%.6f, Q4_0 cos=%.6f | sparse: Q8_0 cos=%.6f, Q4_0 cos=%.6f)\n",
                 pass ? "PASS/CHECK" : "FAIL", c8_dense, c4_dense, c8_sp, c4_sp);
     return pass;
-}
-
-// MTP speculative sampling (nc_sampling.hpp) must emit tokens distributed exactly as plain sampling with the same
-// temperature / top_p / min_p / top_k. CPU only, fixed seeds.
-static double ut_total_variation(const std::vector<double>& p, const std::vector<long>& cnt, long n) {
-    double tv = 0.0;
-    for (size_t i = 0; i < p.size(); ++i) tv += std::fabs((double)cnt[i] / (double)n - p[i]);
-    return 0.5 * tv;
-}
-
-static bool test_mtp_spec_sampling_single_step() {
-    const int V = 64;
-    const long N = 400000;
-    const NcSamplingParams cfgs[4] = {{1.0f, 1.0f, 0.005f, 0}, {0.7f, 0.9f, 0.0f, 20},
-                                      {1.3f, 0.95f, 0.05f, 0}, {1.0f, 1.0f, 0.0f, 0}};
-    std::mt19937_64 rng(12345);
-    std::normal_distribution<float> nd(0.0f, 3.0f);
-    bool ok = true;
-    int cases = 0;
-    double worst_tv = 0.0, worst_tv_plain = 0.0, worst_acc_err = 0.0;
-    for (int trial = 0; trial < 3; ++trial) {
-        std::vector<float> lg((size_t)V);
-        for (auto& x : lg) x = nd(rng);
-        for (const auto& sp : cfgs) {
-            NcSamplingDist d;
-            nc_sampling_dist(lg.data(), V, sp, d);
-            std::vector<double> p((size_t)V, 0.0);
-            for (size_t i = 0; i < d.ids.size(); ++i) p[(size_t)d.ids[i]] = d.w[i] / d.total;
-            int outside = -1;   // a token the filters removed: must always be rejected
-            for (int t = 0; t < V && outside < 0; ++t) if (p[(size_t)t] == 0.0) outside = t;
-            const int drafts[3] = {d.ids[0], d.ids[d.ids.size() / 2], outside};
-            for (int draft : drafts) {
-                if (draft < 0) continue;
-                std::vector<long> cnt((size_t)V, 0), cnt_plain((size_t)V, 0);
-                long acc = 0;
-                for (long n = 0; n < N; ++n) {
-                    bool a = false;
-                    cnt[(size_t)nc_spec_accept_or_resample(d, draft, rng, a)]++;
-                    acc += a;
-                    cnt_plain[(size_t)nc_sample_dist(d, rng)]++;
-                }
-                long leaked = 0;
-                for (int t = 0; t < V; ++t) if (p[(size_t)t] == 0.0) leaked += cnt[(size_t)t];
-                const double tv = ut_total_variation(p, cnt, N);
-                const double tv_plain = ut_total_variation(p, cnt_plain, N);
-                const double acc_err = std::fabs((double)acc / (double)N - p[(size_t)draft]);
-                worst_tv = std::max(worst_tv, tv);
-                worst_tv_plain = std::max(worst_tv_plain, tv_plain);
-                worst_acc_err = std::max(worst_acc_err, acc_err);
-                if (!(tv < 0.006) || leaked != 0 || !(acc_err < 0.004)) ok = false;
-                ++cases;
-            }
-        }
-    }
-    std::printf("[PASS/CHECK] MTP speculative sampling, one step (%d cases x %ld draws): max TV %.5f (plain sampling %.5f), "
-                "max |accept rate - p(draft)| %.5f: %s\n", cases, N, worst_tv, worst_tv_plain, worst_acc_err, ok ? "OK" : "FAIL");
-    return ok;
-}
-
-// Whole draft chains through nc_spec_verify_drafts on a toy model: the joint distribution of the first three emitted
-// tokens must equal the product of the target conditionals, whatever the draft depth.
-static bool test_mtp_spec_sampling_chain() {
-    const int V = 8, L = 3;
-    const long N = 1000000;
-    const NcSamplingParams sp{0.8f, 0.95f, 0.02f, 0};
-    auto mix = [](uint64_t x) {   // splitmix64 finalizer
-        x += 0x9E3779B97F4A7C15ull;
-        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
-        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
-        return x ^ (x >> 31);
-    };
-    auto ctx_hash = [&](const std::vector<int>& ctx) {
-        uint64_t h = 0x243F6A8885A308D3ull;
-        for (int t : ctx) h = mix(h ^ (uint64_t)(t + 1));
-        return h;
-    };
-    auto toy_logits = [&](const std::vector<int>& ctx, std::vector<float>& out) {   // logits in [-3, 3)
-        uint64_t h = ctx_hash(ctx);
-        out.resize((size_t)V);
-        for (auto& x : out) { h = mix(h); x = (float)((double)(h >> 11) * 0x1.0p-53 * 6.0 - 3.0); }
-    };
-    auto toy_draft = [&](const std::vector<int>& ctx) {   // deterministic drafter: usually the argmax, sometimes not
-        std::vector<float> lg;
-        toy_logits(ctx, lg);
-        const uint64_t h = ctx_hash(ctx) >> 7;
-        return (h % 3 == 0) ? (int)((h >> 3) % V) : nc_argmax_logits(lg.data(), V);
-    };
-    std::vector<double> p_ref((size_t)V * V * V, 0.0);
-    {
-        std::vector<float> lg;
-        NcSamplingDist d0, d1, d2;
-        toy_logits({}, lg);
-        nc_sampling_dist(lg.data(), V, sp, d0);
-        for (size_t a = 0; a < d0.ids.size(); ++a) {
-            toy_logits({d0.ids[a]}, lg);
-            nc_sampling_dist(lg.data(), V, sp, d1);
-            for (size_t b = 0; b < d1.ids.size(); ++b) {
-                toy_logits({d0.ids[a], d1.ids[b]}, lg);
-                nc_sampling_dist(lg.data(), V, sp, d2);
-                for (size_t c = 0; c < d2.ids.size(); ++c) {
-                    p_ref[((size_t)d0.ids[a] * V + (size_t)d1.ids[b]) * V + (size_t)d2.ids[c]] =
-                        (d0.w[a] / d0.total) * (d1.w[b] / d1.total) * (d2.w[c] / d2.total);
-                }
-            }
-        }
-    }
-    bool ok = true;
-    std::mt19937_64 rng(777);
-    for (int depth = 0; depth <= 3; ++depth) {   // depth 0: no drafts, i.e. plain sampling (the control)
-        std::vector<long> cnt(p_ref.size(), 0);
-        long drafted = 0, accepted = 0;
-        bool depth_ok = true;
-        std::vector<int> out, drafts, step, ctx;
-        std::vector<std::vector<float>> rows;
-        for (long n = 0; n < N; ++n) {
-            out.clear();
-            while ((int)out.size() < L) {
-                drafts.clear();
-                ctx = out;
-                for (int k = 0; k < depth; ++k) { drafts.push_back(toy_draft(ctx)); ctx.push_back(drafts.back()); }
-                rows.assign((size_t)depth + 1, {});
-                auto target = [&](int i) -> const float* {
-                    std::vector<int> c = out;
-                    c.insert(c.end(), drafts.begin(), drafts.begin() + i);
-                    toy_logits(c, rows[(size_t)i]);
-                    return rows[(size_t)i].data();
-                };
-                step.clear();
-                const int acc = nc_spec_verify_drafts(drafts, V, sp, target, rng, step);
-                if (acc < 0 || (int)step.size() != acc + 1) { depth_ok = false; break; }
-                drafted += depth;
-                accepted += acc;
-                out.insert(out.end(), step.begin(), step.end());
-            }
-            if (!depth_ok) break;
-            cnt[((size_t)out[0] * V + (size_t)out[1]) * V + (size_t)out[2]]++;
-        }
-        long leaked = 0;
-        for (size_t i = 0; i < p_ref.size(); ++i) if (p_ref[i] == 0.0) leaked += cnt[i];
-        const double tv = ut_total_variation(p_ref, cnt, N);
-        depth_ok = depth_ok && tv < 0.01 && leaked == 0;
-        ok &= depth_ok;
-        std::printf("[PASS/CHECK] MTP speculative sampling, draft chains depth %d (%ld x %d tokens): TV %.5f over %zu "
-                    "outcomes, accept %.1f%%: %s\n", depth, N, L, tv, p_ref.size(),
-                    100.0 * (double)accepted / (double)std::max(1L, drafted), depth_ok ? "OK" : "FAIL");
-    }
-    return ok;
 }
 
 static bool test_tekken_consecutive_turns() {
@@ -2597,7 +2345,7 @@ static bool test_gdp_wy_prefill_parity() {
         cudaMemcpy(ds_wy,  hssm0.data(), hssm0.size() * 4, cudaMemcpyHostToDevice);
 
         nc_gdp_recurrence(dq, dkp, dvp, ddec, dbet, dA, ddt, ds_ref, do_ref,
-                          T, H, dk, dv, hh, decay_lb, nullptr, nullptr, is_gguf, is_gguf);
+                          T, H, dk, dv, hh, decay_lb, nullptr, is_gguf, is_gguf);
         bool ran = nc_gdp_wy_prefill(cublas, d_ws, ws_bytes, dq, dkp, dvp, ddec, dbet,
                                      dA, ddt, ds_wy, do_wy, T, H, decay_lb, nullptr, is_gguf, is_gguf);
         cudaDeviceSynchronize();
@@ -2776,7 +2524,7 @@ static bool test_mqa_tiled_tc_parity() {
 
 static bool test_gdp_warp_fast_paths() {
     bool ok = true;
-    /* 1. nc_gdp_recurrence with ssm_hist != nullptr (MTP rollback snapshots) + hh_outer + prebaked A */
+    /* 1. nc_gdp_recurrence with hh_outer + prebaked A */
     {
         const int T = 4, H = 24, dk = 128, dv = 64, n_hh = 3;
         const float decay_lb = -20.0f;
@@ -2797,7 +2545,6 @@ static bool test_gdp_warp_fast_paths() {
         for (auto& x : hssm0) x = dist(rng) * 0.25f;
 
         std::vector<float> ref_s = hssm0;
-        std::vector<float> ref_hist((size_t)T * H * dv * dk, 0.0f);
         std::vector<float> ref_o((size_t)T * H * dv, 0.0f);
         for (int t = 0; t < T; ++t) {
             for (int h = 0; h < H; ++h) {
@@ -2831,16 +2578,15 @@ static bool test_gdp_warp_fast_paths() {
                     for (int i = 0; i < dk; ++i) acc += (double)S[(size_t)r * dk + i] * qf[i];
                     ref_o[((size_t)t * H + h) * dv + r] = (float)acc;
                 }
-                std::memcpy(ref_hist.data() + ((size_t)t * H + h) * dv * dk, S, (size_t)dv * dk * sizeof(float));
             }
         }
 
         __nv_bfloat16 *dq, *dkp, *dvp, *ddec, *dbet, *dout;
-        float *dA, *ddt, *dssm, *dhist;
+        float *dA, *ddt, *dssm;
         cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dkp, hk.size() * 2); cudaMalloc(&dvp, hv.size() * 2);
         cudaMalloc(&ddec, hdec.size() * 2); cudaMalloc(&dbet, hbet.size() * 2); cudaMalloc(&dout, ref_o.size() * 2);
         cudaMalloc(&dA, H * 4); cudaMalloc(&ddt, H * 4);
-        cudaMalloc(&dssm, hssm0.size() * 4); cudaMalloc(&dhist, ref_hist.size() * 4);
+        cudaMalloc(&dssm, hssm0.size() * 4);
         cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
         cudaMemcpy(dkp, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
         cudaMemcpy(dvp, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice);
@@ -2851,23 +2597,21 @@ static bool test_gdp_warp_fast_paths() {
         cudaMemcpy(dssm, hssm0.data(), hssm0.size() * 4, cudaMemcpyHostToDevice);
 
         nc_gdp_recurrence(dq, dkp, dvp, ddec, dbet, dA, ddt, dssm, dout,
-                          T, H, dk, dv, n_hh, decay_lb, nullptr, dhist, true, true);
+                          T, H, dk, dv, n_hh, decay_lb, nullptr, true, true);
         cudaDeviceSynchronize();
         std::vector<uint16_t> go(ref_o.size());
-        std::vector<float> gs(ref_s.size()), gh(ref_hist.size());
+        std::vector<float> gs(ref_s.size());
         cudaMemcpy(go.data(), dout, go.size() * 2, cudaMemcpyDeviceToHost);
         cudaMemcpy(gs.data(), dssm, gs.size() * 4, cudaMemcpyDeviceToHost);
-        cudaMemcpy(gh.data(), dhist, gh.size() * 4, cudaMemcpyDeviceToHost);
-        double max_o = 0.0, max_s = 0.0, max_h = 0.0;
+        double max_o = 0.0, max_s = 0.0;
         for (size_t i = 0; i < go.size(); ++i)
             max_o = std::max(max_o, (double)std::abs(bf16_to_f32(go[i]) - bf16_to_f32(f32_to_bf16(ref_o[i]))));
         for (size_t i = 0; i < gs.size(); ++i) max_s = std::max(max_s, (double)std::abs(gs[i] - ref_s[i]));
-        for (size_t i = 0; i < gh.size(); ++i) max_h = std::max(max_h, (double)std::abs(gh[i] - ref_hist[i]));
-        bool pass = (max_o <= 1e-2 && max_s < 1e-4 && max_h < 1e-4);
-        std::printf("[%s] GDP warp128x8 MTP+ssm_hist+hh_outer (T=4, H=24): max_o=%.6f max_s=%.2e max_hist=%.2e\n",
-                    pass ? "PASS/CHECK" : "FAIL", max_o, max_s, max_h);
+        bool pass = (max_o <= 1e-2 && max_s < 1e-4);
+        std::printf("[%s] GDP warp128x8 hh_outer (T=4, H=24): max_o=%.6f max_s=%.2e\n",
+                    pass ? "PASS/CHECK" : "FAIL", max_o, max_s);
         ok &= pass;
-        cudaFree(dhist); cudaFree(dssm); cudaFree(ddt); cudaFree(dA);
+        cudaFree(dssm); cudaFree(ddt); cudaFree(dA);
         cudaFree(dout); cudaFree(dbet); cudaFree(ddec); cudaFree(dvp); cudaFree(dkp); cudaFree(dq);
     }
 
@@ -2941,19 +2685,6 @@ static bool test_prefix_split_pos() {
     return ok;
 }
 
-static bool test_decode_serve_path() {
-    bool ok = true;
-    ok &= (nc_decode_serve_path("/tmp/a.png") == "/tmp/a.png");
-    ok &= (nc_decode_serve_path("/tmp/my%20pic%251.png") == "/tmp/my pic%1.png");
-    // Single-pass decode: `%2520` must become literal `%20`, never a space.
-    ok &= (nc_decode_serve_path("a%2520b") == "a%20b");
-    ok &= (nc_decode_serve_path("trail%") == "trail%");
-    ok &= (nc_decode_serve_path("") == "");
-    std::printf("[%s] Serve image path percent-decoding: %s\n",
-                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
-    return ok;
-}
-
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -2984,20 +2715,14 @@ int main() {
     ok &= test_gpu_sampling();
     ok &= test_gumbel_top_draw_clamp();
     ok &= test_mxfp4_tc_grouped_parity();
-    ok &= test_mmproj_gguf();
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();
-    ok &= test_mtp_spec_sampling_single_step();
-    ok &= test_mtp_spec_sampling_chain();
     ok &= test_tekken_consecutive_turns();
     ok &= test_tekken_available_tools_placement();
     ok &= test_http_json_escape_utf8();
     ok &= test_peer_link_decision();
-    ok &= test_max_verify_drafts();
-    ok &= test_rollback_copy();
     ok &= test_prefix_split_pos();
-    ok &= test_decode_serve_path();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

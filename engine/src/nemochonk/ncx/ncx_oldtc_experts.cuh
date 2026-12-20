@@ -11,7 +11,7 @@
 //   k_expert_act     (existing) clamped relu^2 and the optional H-transform of the w1 output (FP32 buffer);
 //   k_expert_w2_h    the same for w2 (768 rows, K = 4096, activation tile read from the FP32 buffer and rounded to FP16).
 // FP16 operands (11 significant bits, the same as the TF32 path of sm_80+) with FP32 accumulation: not bit-identical to the dp4a kernels, checked by the
-// prefill-path golden. The choice depends only on the token rows of the call (g_cur_T >= 32), like the TF32 path (plain vs drafted prefill identical).
+// prefill-path golden. The choice depends only on the token rows of the call (g_cur_T >= 32), like the TF32 path.
 // Selected by the arch table (grouped_f16: Turing, Volta); NCX_GROUPED_F16=0/1 overrides.
 //
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.

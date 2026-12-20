@@ -48,9 +48,6 @@ struct TekkenSpecialIds {
     int32_t tool_results_open = 7;
     int32_t tool_results_close = 8;
     int32_t tool_calls        = 9;
-    int32_t img               = 10;
-    int32_t img_break         = 12;
-    int32_t img_end           = 13;
     int32_t sys_open          = 17;
     int32_t sys_close         = 18;
     int32_t think_open        = 20;

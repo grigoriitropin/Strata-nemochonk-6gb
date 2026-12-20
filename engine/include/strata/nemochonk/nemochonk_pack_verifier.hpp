@@ -2,12 +2,10 @@
 // =============================================================================
 // engine/include/strata/nemochonk/nemochonk_pack_verifier.hpp
 //
-// First-party C++20 `.strata v1.2 / v3.1` Zero-Day Pack Auditor supporting all
-// four NemoChonk-Nano-95B-A7B release shard profiles:
+// First-party C++20 `.strata v1.2 / v3.1` Zero-Day Pack Auditor supporting
+// both NemoChonk-Nano-95B-A7B release shard profiles:
 //   - profile 0: TieredCore   (`nemochonk_nano_v31`)
 //   - profile 1: UnifiedCore  (`nemochonk_nano_v31`)
-//   - profile 3: VisionShard  (`nemochonk_vision_v31`)
-//   - profile 4: DrafterShard (`nemochonk_dmtp5_v31`)
 //
 // Validates:
 //   1. 16 KiB (`16,384 B`) file size, section offset, and byte-length alignment
@@ -20,9 +18,7 @@
 //      alignment, non-overlapping Section-4 slabs, `STRP` probabilities in [0, 1],
 //      and codec distribution histogram (`MXFP4`, `S2_E8P`, `S3_K`, `S4_K`,
 //      `S6_K`, `S8_K`).
-//   5. Drafter packs (`profile 4`): `DMTP5V31` 64 B header (`version == 310`),
-//      `lora_A`/`lora_B`/`litetree_proj`, and `dmtp5.screen_head.weight` (`MXFP4`).
-//   6. Section-5 `"STCHK31\0"` golden self-check and optional streaming SHA-256
+//   5. Section-5 `"STCHK31\0"` golden self-check and optional streaming SHA-256
 //      verification across every non-empty section with zero OpenSSL dependency.
 // =============================================================================
 

@@ -89,7 +89,7 @@ bool parse_csv_ints_strict(const std::string& s, std::vector<int>& out) {
     return !out.empty();
 }
 
-// Shared with MTP speculative sampling (nc_sampling.hpp), so both draw from exactly the same distribution.
+// Uses the sampler of nc_sampling.hpp.
 int sample_logits(const std::vector<float>& logits, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
     return nc_sample_logits(logits.data(), (int)logits.size(), NcSamplingParams{temp, top_p, min_p, top_k}, rng);
 }
@@ -134,19 +134,9 @@ void print_usage() {
         "  --min-p F              Min-p threshold (default: 0.005)\n"
         "  --top-k N              Top-k cutoff (default: 0 = off)\n"
         "  --seed N               RNG seed (default: 42)\n"
-        "  --mtp 0|1              Enable MTP speculative head (default: 0)\n"
-        "  --mtp-dir PATH         External Safetensors dir or GGUF file supplying MTP head\n"
-        "  --mtp-gguf PATH        Alias for --mtp-dir when supplying an MTP GGUF file\n"
-        "  --mtp-depth K          MTP draft depth 1..5 (default: 3)\n"
-        "  --mtp-adaptive 0|1     Dynamically adapt MTP depth to acceptance EMA (default: 1)\n"
-        "  --cuda-graph 0|1       Decode / verify (T <= 6): replay each GDP block's segment as one CUDA graph instead of\n"
+        "  --cuda-graph 0|1       Decode (T <= 6): replay each GDP block's segment as one CUDA graph instead of\n"
         "                         ~20 kernel launches (default 0, or STRATA_NC_CUDA_GRAPH=1); a segment that cannot be\n"
         "                         captured runs as before\n"
-        "  --mtp-sample 0|1       Use MTP drafts for --temp > 0 too, via exact speculative sampling (default: 1)\n"
-        "  --mmproj PATH          Pixtral GGUF vision projector (mmproj-q8_0.gguf)\n"
-        "  --image PATH           Image file to attach to --chat (requires --mmproj)\n"
-        "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
-        "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
@@ -201,8 +191,6 @@ int run_info(const std::string& model_dir) {
     std::printf("latent_shortcut_moe: experts=%d, topk=%d, latent=%d, inter=%d, scale=%.2f, clamp=%.1f\n",
                 cfg.num_experts, cfg.num_experts_per_tok, cfg.expert_latent_dim, cfg.expert_hidden_dim,
                 cfg.routed_scale, cfg.clamp_scale);
-    std::printf("mtp:                %s (depth=%d, layers=%d, is_moe=%d, shortcut=%d)\n",
-                cfg.has_mtp ? "present" : "none", cfg.mtp_depth, cfg.mtp_n_layers, (int)cfg.mtp_is_moe, (int)cfg.mtp_shortcut_moe);
     return 0;
 }
 
@@ -213,12 +201,16 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     double total_expert_vram_gib = pl.peer_expert_vram_gib;
     for (double g : pl.expert_vram_gib) total_expert_vram_gib += g;
     const int expert_cache_mib = (int)std::llround(total_expert_vram_gib * 1024.0);
-    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d "
-                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d\n",
-                pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
+#if defined(STRATA_USE_HIP)
+    const char* backend_name = "hip";
+#else
+    const char* backend_name = "cuda";
+#endif
+    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=%s gpus=%d blocks=%d vocab=%d chunk=%d "
+                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d\n",
+                backend_name, pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
                 total_gpu_experts, pl.total_moe_experts,
-                total_gpu_experts, pl.total_moe_experts, expert_cache_mib,
-                (int)pl.mtp_loaded, (int)eng.has_mmproj());
+                total_gpu_experts, pl.total_moe_experts, expert_cache_mib);
     std::printf("READY %d stop\n", eng.max_ctx());
     std::fflush(stdout);
 
@@ -315,7 +307,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             int top_k = 0;
             uint64_t seed = 42;
             bool prefill_only = false;
-            std::vector<std::string> image_paths;
+            bool has_img = false;
             std::string tok_csv;
             std::string tok;
             while (iss >> tok) {
@@ -342,7 +334,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         int iv = 0;
                         if (parse_i32_safe(v, iv) && iv != 0) prefill_only = true;
                     } else if (k == "image") {
-                        image_paths.push_back(nc_decode_serve_path(v));
+                        has_img = true;
                     }
                     // Ignore unknown key=val gracefully
                 } else {
@@ -357,6 +349,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 std::fflush(stdout);
                 continue;
             }
+            if (has_img) {
+                std::printf("ERR images_not_enabled\n");
+                std::fflush(stdout);
+                continue;
+            }
             if ((int)ids.size() > opts.max_ctx) {
                 std::printf("ERR prompt_exceeds_ctx\n");
                 std::fflush(stdout);
@@ -364,7 +361,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             }
 
             if (is_stopped()) {
-                std::printf("DONE 0 %zu 0.00 0.00 stopped 0 0 0 0 0\n", ids.size());
+                std::printf("DONE 0 %zu 0.00 0.00 stopped 0 0 0\n", ids.size());
                 std::fflush(stdout);
                 continue;
             }
@@ -377,236 +374,67 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             bool prefill_err = false;
             bool stopped_prefill = false;
             int reused = 0;
-            size_t effective_prompt_tokens = ids.size();
             double pp_ms = 0.0;
 
-            if (!image_paths.empty()) {
-                if (!eng.has_mmproj()) {
-                    std::printf("ERR no_mmproj\n");
-                    std::fflush(stdout);
-                    continue;
-                }
-                std::vector<int> img_pos;
-                for (size_t i = 0; i < ids.size(); ++i) {
-                    if (ids[i] == TekkenTokenizer::ID_IMG) img_pos.push_back((int)i);
-                }
-                const bool replace_placeholders = (img_pos.size() == image_paths.size());
-                if (!replace_placeholders && !img_pos.empty()) {
-                    std::printf("ERR image_count_mismatch\n");
-                    std::fflush(stdout);
-                    continue;
-                }
-                int fallback_pos = std::min<int>(1, (int)ids.size());
-                if (!replace_placeholders) {
-                    for (int i = (int)ids.size() - 1; i >= 0; --i) {
-                        if (ids[(size_t)i] == TekkenTokenizer::ID_INST) {
-                            fallback_pos = i + 1;
-                            break;
-                        }
-                    }
-                }
-
-                struct EncodedImg {
-                    std::vector<uint16_t> bf16;
-                    int tokens = 0;
-                };
-                std::vector<EncodedImg> enc_imgs(image_paths.size());
-                size_t img_total_tokens = 0;
-                bool img_encode_err = false;
-                auto t0 = std::chrono::steady_clock::now();
-                for (size_t k = 0; k < image_paths.size(); ++k) {
-                    if (is_stopped()) {
-                        stopped_prefill = true;
-                        break;
-                    }
-                    if (!eng.encode_image_file(image_paths[k], enc_imgs[k].bf16, enc_imgs[k].tokens, err)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        std::fflush(stdout);
-                        img_encode_err = true;
-                        break;
-                    }
-                    img_total_tokens += (size_t)enc_imgs[k].tokens + 1; // vision tokens + [IMG_END]
-                }
-                if (img_encode_err) continue;
-                if (stopped_prefill) {
-                    pp_ms = std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - t0).count();
-                    std::printf("DONE 0 %zu %.2f 0.00 stopped 0 0 0 0 0\n", ids.size(), pp_ms);
-                    std::fflush(stdout);
-                    continue;
-                }
-
-                effective_prompt_tokens = replace_placeholders
-                    ? (ids.size() - img_pos.size() + img_total_tokens)
-                    : (ids.size() + img_total_tokens);
-                if ((int)effective_prompt_tokens > opts.max_ctx) {
-                    std::printf("ERR prompt_exceeds_ctx\n");
-                    std::fflush(stdout);
-                    continue;
-                }
-
-                const int first_img_pos = replace_placeholders ? img_pos[0] : fallback_pos;
-                if (first_img_pos > 0) {
-                    const int reuse_lim = std::min<int>(first_img_pos + 1, (int)ids.size());
-                    reused = eng.reuse_prefix(ids.data(), reuse_lim, err);
-                    if (reused < 0) {
-                        std::printf("ERR %s\n", err.c_str());
-                        std::fflush(stdout);
-                        continue;
-                    }
-                    if (reused > first_img_pos) {
-                        eng.reset_state();
-                        reused = 0;
-                    }
-                } else {
-                    eng.reset_state();
-                    reused = 0;
-                }
-                if (reused > 0) {
-                    std::printf("RESUME %d\n", reused);
-                    std::fflush(stdout);
-                }
-
-                static const int kImgEndTok = TekkenTokenizer::ID_IMG_END;
-                struct PrefillOp {
-                    bool is_image = false;
-                    const int* ids_ptr = nullptr;
-                    const uint16_t* emb_ptr = nullptr;
-                    int len = 0;
-                };
-                std::vector<PrefillOp> ops;
-                int cur = reused;
-                if (replace_placeholders) {
-                    for (size_t k = 0; k < image_paths.size(); ++k) {
-                        if (img_pos[k] > cur) {
-                            ops.push_back({false, ids.data() + cur, nullptr, img_pos[k] - cur});
-                        }
-                        if (enc_imgs[k].tokens > 0) {
-                            ops.push_back({true, nullptr, enc_imgs[k].bf16.data(), enc_imgs[k].tokens});
-                        }
-                        ops.push_back({false, &kImgEndTok, nullptr, 1});
-                        cur = img_pos[k] + 1;
-                    }
-                    if (cur < (int)ids.size()) {
-                        ops.push_back({false, ids.data() + cur, nullptr, (int)ids.size() - cur});
-                    }
-                } else {
-                    if (fallback_pos > cur) {
-                        ops.push_back({false, ids.data() + cur, nullptr, fallback_pos - cur});
-                    }
-                    for (size_t k = 0; k < image_paths.size(); ++k) {
-                        if (enc_imgs[k].tokens > 0) {
-                            ops.push_back({true, nullptr, enc_imgs[k].bf16.data(), enc_imgs[k].tokens});
-                        }
-                        ops.push_back({false, &kImgEndTok, nullptr, 1});
-                    }
-                    cur = fallback_pos;
-                    if (cur < (int)ids.size()) {
-                        ops.push_back({false, ids.data() + cur, nullptr, (int)ids.size() - cur});
-                    }
-                }
-
-                eng.reset_stats();
-                int forwarded = 0;
-                for (size_t oi = 0; oi < ops.size(); ++oi) {
-                    const auto& op = ops[oi];
-                    int op_off = 0;
-                    while (op_off < op.len) {
-                        if (is_stopped()) {
-                            stopped_prefill = true;
-                            break;
-                        }
-                        const int chunk = std::min(op.len - op_off, step_chunk);
-                        const bool is_last = (oi + 1 == ops.size()) && (op_off + chunk == op.len);
-                        const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
-                        int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
-                        bool fwd_ok = op.is_image
-                            ? eng.forward_embeddings_bf16(op.emb_ptr + (size_t)op_off * (size_t)cfg.dim,
-                                                          chunk, want_logits,
-                                                          want_logits ? &logits : nullptr, greedy_ptr, err)
-                            : eng.forward_tokens(op.ids_ptr + op_off, chunk, want_logits,
-                                                 want_logits ? &logits : nullptr, greedy_ptr, err);
-                        if (!fwd_ok) {
-                            std::printf("ERR %s\n", err.c_str());
-                            std::fflush(stdout);
-                            prefill_err = true;
-                            break;
-                        }
-                        op_off += chunk;
-                        forwarded += chunk;
-                        const double cur_pp_ms = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - t0).count();
-                        const double pp_tps = (cur_pp_ms > 1e-6) ? ((double)forwarded * 1000.0 / cur_pp_ms) : 0.0;
-                        std::printf("PP %d %zu %.2f %.2f\n", reused + forwarded, effective_prompt_tokens, cur_pp_ms, pp_tps);
-                        std::fflush(stdout);
-                    }
-                    if (prefill_err || stopped_prefill) break;
-                }
-                if (prefill_err) continue;
-                pp_ms = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - t0).count();
-            } else {
-                reused = eng.reuse_prefix(ids.data(), (int)ids.size(), err);
-                if (reused < 0) {
-                    std::printf("ERR %s\n", err.c_str());
-                    std::fflush(stdout);
-                    continue;
-                }
-                if (reused > 0) {
-                    std::printf("RESUME %d\n", reused);
-                    std::fflush(stdout);
-                }
-
-                const int delta = (int)ids.size() - reused;
-                const int split_pos = nc_prefix_split_pos(
-                    ids.data(), (int)ids.size(), reused,
-                    TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
-
-                eng.reset_stats();
-                auto t0 = std::chrono::steady_clock::now();
-                int off = 0;
-                while (off < delta) {
-                    if (is_stopped()) {
-                        stopped_prefill = true;
-                        break;
-                    }
-                    int chunk = std::min(delta - off, step_chunk);
-                    if (split_pos > reused + off && reused + off + chunk > split_pos) {
-                        chunk = split_pos - (reused + off);
-                    }
-                    const bool is_last = (off + chunk == delta);
-                    const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
-                    int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
-                    if (!eng.forward_tokens(ids.data() + reused + off, chunk, want_logits,
-                                            want_logits ? &logits : nullptr, greedy_ptr, err)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        std::fflush(stdout);
-                        prefill_err = true;
-                        break;
-                    }
-                    off += chunk;
-                    if (split_pos > 0 && reused + off == split_pos && eng.cur_pos() >= 16) {
-                        eng.save_prefix_checkpoint();
-                    }
-                    const double cur_pp_ms = std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - t0).count();
-                    const double pp_tps = (cur_pp_ms > 1e-6) ? ((double)off * 1000.0 / cur_pp_ms) : 0.0;
-                    std::printf("PP %d %zu %.2f %.2f\n", reused + off, ids.size(), cur_pp_ms, pp_tps);
-                    std::fflush(stdout);
-                }
-                if (prefill_err) continue;
-
-                pp_ms = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - t0).count();
+            reused = eng.reuse_prefix(ids.data(), (int)ids.size(), err);
+            if (reused < 0) {
+                std::printf("ERR %s\n", err.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            if (reused > 0) {
+                std::printf("RESUME %d\n", reused);
+                std::fflush(stdout);
             }
 
-            if (!stopped_prefill && image_paths.empty() && eng.cur_pos() >= 16) {
+            const int delta = (int)ids.size() - reused;
+            const int split_pos = nc_prefix_split_pos(
+                ids.data(), (int)ids.size(), reused,
+                TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
+
+            eng.reset_stats();
+            auto t0 = std::chrono::steady_clock::now();
+            int off = 0;
+            while (off < delta) {
+                if (is_stopped()) {
+                    stopped_prefill = true;
+                    break;
+                }
+                int chunk = std::min(delta - off, step_chunk);
+                if (split_pos > reused + off && reused + off + chunk > split_pos) {
+                    chunk = split_pos - (reused + off);
+                }
+                const bool is_last = (off + chunk == delta);
+                const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
+                int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
+                if (!eng.forward_tokens(ids.data() + reused + off, chunk, want_logits,
+                                        want_logits ? &logits : nullptr, greedy_ptr, err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    std::fflush(stdout);
+                    prefill_err = true;
+                    break;
+                }
+                off += chunk;
+                if (split_pos > 0 && reused + off == split_pos && eng.cur_pos() >= 16) {
+                    eng.save_prefix_checkpoint();
+                }
+                const double cur_pp_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+                const double pp_tps = (cur_pp_ms > 1e-6) ? ((double)off * 1000.0 / cur_pp_ms) : 0.0;
+                std::printf("PP %d %zu %.2f %.2f\n", reused + off, ids.size(), cur_pp_ms, pp_tps);
+                std::fflush(stdout);
+            }
+            if (prefill_err) continue;
+
+            pp_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (!stopped_prefill && eng.cur_pos() >= 16) {
                 eng.save_prefix_checkpoint();
             }
             if (stopped_prefill) {
                 const auto& pst = eng.stats();
-                std::printf("DONE 0 %zu %.2f 0.00 stopped 0 0 %d %llu %llu\n",
-                            effective_prompt_tokens, pp_ms, reused,
+                std::printf("DONE 0 %zu %.2f 0.00 stopped %d %llu %llu\n",
+                            ids.size(), pp_ms, reused,
                             (unsigned long long)(pst.vram_expert_hits + pst.peer_expert_hits),
                             (unsigned long long)pst.total_expert_lookups);
                 std::fflush(stdout);
@@ -614,8 +442,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             }
             if (max_new == 0) {
                 const auto& pst = eng.stats();
-                std::printf("DONE 0 %zu %.2f 0.00 length 0 0 %d %llu %llu\n",
-                            effective_prompt_tokens, pp_ms, reused,
+                std::printf("DONE 0 %zu %.2f 0.00 length %d %llu %llu\n",
+                            ids.size(), pp_ms, reused,
                             (unsigned long long)(pst.vram_expert_hits + pst.peer_expert_hits),
                             (unsigned long long)pst.total_expert_lookups);
                 std::fflush(stdout);
@@ -624,7 +452,6 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             if (temp > 0.0f) {
                 next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
             }
-            const NcSamplingParams sp{temp, top_p, min_p, top_k};
 
             eng.reset_stats();
             int gen_cnt = 0;
@@ -651,69 +478,23 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     finish = "stopped";
                     break;
                 }
-                if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
-                    std::vector<int> step_toks;
-                    const bool step_ok = temp <= 0.0f
-                        ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
-                        : eng.step_mtp_sample(next_id, opts.mtp_depth, sp, rng, step_toks, err);
-                    if (!step_ok) {
-                        std::printf("ERR %s\n", err.c_str());
-                        std::fflush(stdout);
-                        decode_err = true;
-                        break;
-                    }
-                    if (is_stopped()) {
-                        finish = "stopped";
-                        break;
-                    }
-                    bool stop_loop = false;
-                    for (size_t si = 0; si < step_toks.size(); ++si) {
-                        int tid = step_toks[si];
-                        if (si + 1 < step_toks.size()) {
-                            if (is_stopped()) {
-                                finish = "stopped";
-                                stop_loop = true;
-                                break;
-                            }
-                            std::printf("T %d\n", tid);
-                            std::fflush(stdout);
-                            gen_cnt++;
-                            if (tid == TekkenTokenizer::ID_EOS) {
-                                finish = "stop";
-                                stop_loop = true;
-                                break;
-                            }
-                            if (gen_cnt >= max_new) {
-                                finish = "length";
-                                stop_loop = true;
-                                break;
-                            }
-                        } else {
-                            next_id = tid;
-                        }
-                    }
-                    if (stop_loop) break;
-                } else {
-                    if (!eng.forward_and_sample(&next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        std::fflush(stdout);
-                        decode_err = true;
-                        break;
-                    }
+                if (!eng.forward_and_sample(&next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    std::fflush(stdout);
+                    decode_err = true;
+                    break;
                 }
             }
             if (decode_err) continue;
 
             const double tg_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - tg0).count();
-            if (gen_cnt > 0 && image_paths.empty() && eng.cur_pos() >= 16) {
+            if (gen_cnt > 0 && eng.cur_pos() >= 16) {
                 eng.save_prefix_checkpoint();
             }
             const auto& st = eng.stats();
-            std::printf("DONE %d %zu %.2f %.2f %s %llu %llu %d %llu %llu\n",
-                        gen_cnt, effective_prompt_tokens, pp_ms, tg_ms, finish,
-                        (unsigned long long)st.mtp_accepted,
-                        (unsigned long long)st.mtp_drafted,
+            std::printf("DONE %d %zu %.2f %.2f %s %d %llu %llu\n",
+                        gen_cnt, ids.size(), pp_ms, tg_ms, finish,
                         reused,
                         (unsigned long long)(st.vram_expert_hits + st.peer_expert_hits),
                         (unsigned long long)st.total_expert_lookups);
@@ -729,7 +510,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
 int main(int argc, char** argv) {
     NcEngineOpts opts;
-    std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path;
+    std::string chat_msg, system_msg, prompt_txt, ids_csv;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
     int gen_n = 128;
@@ -801,16 +582,7 @@ int main(int argc, char** argv) {
         else if (a == "--min-p") min_p = std::strtof(nx().c_str(), nullptr);
         else if (a == "--top-k") top_k = std::atoi(nx().c_str());
         else if (a == "--seed") { uint64_t uv = seed; if (parse_u64_safe(nx(), uv)) seed = uv; }
-        else if (a == "--mtp") opts.load_mtp = (std::atoi(nx().c_str()) != 0);
-        else if (a == "--mtp-dir" || a == "--mtp-gguf") { opts.mtp_dir = nx(); opts.load_mtp = true; }
-        else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
-        else if (a == "--mtp-adaptive") opts.mtp_adaptive = (std::atoi(nx().c_str()) != 0);
         else if (a == "--cuda-graph") opts.cuda_graph = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
-        else if (a == "--mtp-sample") opts.mtp_sample = (std::atoi(nx().c_str()) != 0);
-        else if (a == "--mmproj") opts.mmproj_path = nx();
-        else if (a == "--image") image_path = nx();
-        else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
-        else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
@@ -896,15 +668,15 @@ int main(int argc, char** argv) {
         http_cfg.default_top_k = top_k;
         http_cfg.default_seed = seed;
         http_cfg.default_max_tokens = (gen_n > 128) ? gen_n : 2048;
-        return run_openai_http_server(eng, tok, opts, http_cfg, sample_logits);
+        return run_openai_http_server(eng, tok, opts, http_cfg);
     }
 
     if (do_bench) {
         auto pp_lens = parse_csv_ints(pp_csv);
-        std::printf("\n| Mode | GPUs | Prompt (tok) | Gen (tok) | pp (tok/s) | tg (tok/s) | VRAM Hit%% | Promotes |\n");
-        std::printf("|---|---:|---:|---:|---:|---:|---:|---:|\n");
+        std::printf("\n| GPUs | Prompt (tok) | Gen (tok) | pp (tok/s) | tg (tok/s) | VRAM Hit%% | Promotes |\n");
+        std::printf("|---:|---:|---:|---:|---:|---:|---:|\n");
 
-        // Build deterministic realistic English+code token sequence so MoE routing & MTP acceptance match real workloads
+        // Build deterministic realistic English+code token sequence so MoE routing matches real workloads
                 std::string seed_text =
             "A hybrid Mixture-of-Experts language model combines linear-time Gated Delta Product recurrence layers "
             "with periodic DeepSeek Sparse Attention layers and latent routed experts quantized in OCP MXFP4. "
@@ -958,21 +730,11 @@ int main(int argc, char** argv) {
                 int generated = 0;
                 while (generated < bench_tg) {
                     if (next_id == TekkenTokenizer::ID_EOS) next_id = 1500 + (generated % 5000);
-                    if (opts.load_mtp || opts.lookup_min_match > 0) {
-                        std::vector<int> step_toks;
-                        if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
-                            std::fprintf(stderr, "BENCH ERROR (mtp): %s\n", err.c_str());
-                            return 1;
-                        }
-                        generated += (int)step_toks.size();
-                        next_id = step_toks.back();
-                    } else {
-                        if (!eng.forward_tokens(&next_id, 1, false, nullptr, &next_id, err)) {
-                            std::fprintf(stderr, "BENCH ERROR (tg): %s\n", err.c_str());
-                            return 1;
-                        }
-                        generated++;
+                    if (!eng.forward_tokens(&next_id, 1, false, nullptr, &next_id, err)) {
+                        std::fprintf(stderr, "BENCH ERROR (tg): %s\n", err.c_str());
+                        return 1;
                     }
+                    generated++;
                 }
                 auto tg1 = std::chrono::steady_clock::now();
                 double tg_s = std::chrono::duration<double>(tg1 - tg0).count();
@@ -981,24 +743,9 @@ int main(int argc, char** argv) {
                 const auto& st = eng.stats();
                 double hit_pct = st.total_expert_lookups > 0
                     ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
-                const char* mode_lbl = (opts.load_mtp && opts.lookup_min_match > 0) ? "MTP+Lookup"
-                                     : (opts.load_mtp ? "MTP" : (opts.lookup_min_match > 0 ? "Lookup" : "Base"));
-                std::printf("| %s | %d | %d | %d | %.2f | %.2f | %.1f%% | %llu |\n",
-                            mode_lbl,
+                std::printf("| %d | %d | %d | %.2f | %.2f | %.1f%% | %llu |\n",
                             eng.placement().num_gpus, pp_n, generated, pp_tps, tg_tps, hit_pct,
                             (unsigned long long)st.lru_promotions);
-    if (st.mtp_steps > 0) {
-        std::fprintf(stderr, "[nc] MTP: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
-                     (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,
-                     100.0 * (double)st.mtp_accepted / std::max<double>(1.0, (double)st.mtp_drafted),
-                     (double)(st.mtp_accepted + st.mtp_steps) / (double)st.mtp_steps);
-    }
-    if (st.lookup_steps > 0) {
-        std::fprintf(stderr, "[nc] Lookup: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
-                     (unsigned long long)st.lookup_accepted, (unsigned long long)st.lookup_drafted,
-                     100.0 * (double)st.lookup_accepted / std::max<double>(1.0, (double)st.lookup_drafted),
-                     (double)(st.lookup_accepted + st.lookup_steps) / (double)st.lookup_steps);
-    }
     if (st.elastic_borrows > 0 || st.elastic_returns > 0) {
         std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
                      (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);
@@ -1035,41 +782,7 @@ int main(int argc, char** argv) {
     bool need_logits = (temp > 0.0f) || !opts.dump_taps_dir.empty();
 
     auto t_pp0 = std::chrono::steady_clock::now();
-    if (!image_path.empty()) {
-        if (!eng.has_mmproj()) {
-            std::fprintf(stderr, "ERROR: --image requires --mmproj PATH\n");
-            return 2;
-        }
-        std::vector<uint16_t> img_bf16;
-        int img_toks = 0;
-        if (!eng.encode_image_file(image_path, img_bf16, img_toks, err)) {
-            std::fprintf(stderr, "ERROR encoding image: %s\n", err.c_str());
-            return 1;
-        }
-        // Inject image embeddings right after [INST] (or BOS if --prompt)
-        int split_idx = 1;
-        for (size_t i = 0; i < prompt_ids.size(); ++i) {
-            if (prompt_ids[i] == TekkenTokenizer::ID_INST) { split_idx = (int)i + 1; break; }
-        }
-        if (!eng.forward_tokens(prompt_ids.data(), split_idx, false, nullptr, nullptr, err)) {
-            std::fprintf(stderr, "ERROR in prefill prefix: %s\n", err.c_str());
-            return 1;
-        }
-        if (!eng.forward_embeddings_bf16(img_bf16.data(), img_toks, false, nullptr, nullptr, err)) {
-            std::fprintf(stderr, "ERROR in image prefill: %s\n", err.c_str());
-            return 1;
-        }
-        const int img_end_id = 13; // [IMG_END]
-        if (!eng.forward_tokens(&img_end_id, 1, false, nullptr, nullptr, err)) {
-            std::fprintf(stderr, "ERROR in image_end prefill: %s\n", err.c_str());
-            return 1;
-        }
-        if (!eng.forward_tokens(prompt_ids.data() + split_idx, (int)prompt_ids.size() - split_idx,
-                                need_logits, need_logits ? &logits : nullptr, &next_id, err)) {
-            std::fprintf(stderr, "ERROR in prefill suffix: %s\n", err.c_str());
-            return 1;
-        }
-    } else if (!eng.forward_tokens(prompt_ids.data(), (int)prompt_ids.size(), need_logits,
+    if (!eng.forward_tokens(prompt_ids.data(), (int)prompt_ids.size(), need_logits,
                             need_logits ? &logits : nullptr, &next_id, err)) {
         std::fprintf(stderr, "ERROR in prefill: %s\n", err.c_str());
         return 1;
@@ -1098,9 +811,7 @@ int main(int argc, char** argv) {
     eng.reset_stats();
     auto t_tg0 = std::chrono::steady_clock::now();
     int gen_cnt = 0;
-    std::vector<int> gen_ids;
     while (gen_cnt < gen_n) {
-        gen_ids.push_back(next_id);
         std::string piece = tok.decode_token(next_id, false);
         std::fwrite(piece.data(), 1, piece.size(), stdout);
         std::fflush(stdout);
@@ -1108,32 +819,9 @@ int main(int argc, char** argv) {
         if (next_id == TekkenTokenizer::ID_EOS) break;
         if (gen_cnt >= gen_n) break;
 
-        if ((opts.load_mtp || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
-            std::vector<int> step_toks;
-            const bool step_ok = temp <= 0.0f
-                ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
-                : eng.step_mtp_sample(next_id, opts.mtp_depth, NcSamplingParams{temp, top_p, min_p, top_k}, rng,
-                                      step_toks, err);
-            if (!step_ok) {
-                std::fprintf(stderr, "\nERROR in MTP decode: %s\n", err.c_str());
-                return 1;
-            }
-            for (size_t si = 0; si + 1 < step_toks.size() && gen_cnt < gen_n; ++si) {
-                int tid = step_toks[si];
-                gen_ids.push_back(tid);
-                std::string sp = tok.decode_token(tid, false);
-                std::fwrite(sp.data(), 1, sp.size(), stdout);
-                std::fflush(stdout);
-                gen_cnt++;
-                if (tid == TekkenTokenizer::ID_EOS) { next_id = tid; break; }
-            }
-            if (next_id == TekkenTokenizer::ID_EOS || gen_cnt >= gen_n) break;
-            next_id = step_toks.back();
-        } else {
-            if (!eng.forward_and_sample(&next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {
-                std::fprintf(stderr, "\nERROR in decode: %s\n", err.c_str());
-                return 1;
-            }
+        if (!eng.forward_and_sample(&next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {
+            std::fprintf(stderr, "\nERROR in decode: %s\n", err.c_str());
+            return 1;
         }
     }
     auto t_tg1 = std::chrono::steady_clock::now();
@@ -1148,18 +836,6 @@ int main(int argc, char** argv) {
                  hit_pct, (unsigned long long)(st.vram_expert_hits + st.peer_expert_hits),
                  (unsigned long long)st.total_expert_lookups,
                  (unsigned long long)st.lru_promotions);
-    if (st.mtp_steps > 0) {
-        std::fprintf(stderr, "[nc] MTP: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
-                     (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,
-                     100.0 * (double)st.mtp_accepted / std::max<double>(1.0, (double)st.mtp_drafted),
-                     (double)(st.mtp_accepted + st.mtp_steps) / (double)st.mtp_steps);
-    }
-    if (st.lookup_steps > 0) {
-        std::fprintf(stderr, "[nc] Lookup: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
-                     (unsigned long long)st.lookup_accepted, (unsigned long long)st.lookup_drafted,
-                     100.0 * (double)st.lookup_accepted / std::max<double>(1.0, (double)st.lookup_drafted),
-                     (double)(st.lookup_accepted + st.lookup_steps) / (double)st.lookup_steps);
-    }
     if (st.elastic_borrows > 0 || st.elastic_returns > 0) {
         std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
                      (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);

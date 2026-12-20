@@ -7,13 +7,13 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #endif
 
 namespace strata::nemochonk {
 
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#if defined(__AVX2__) && defined(__FMA__)
 namespace {
 
 inline float hsum256_ps_avx2(__m256 v) noexcept {
@@ -36,7 +36,7 @@ inline int hsum256_epi32_avx2(__m256i v) noexcept {
 }
 
 inline float fp16_u16_to_f32_avx2(uint16_t h) noexcept {
-#if defined(__F16C__) || defined(_MSC_VER)
+#if defined(__F16C__)
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)h)));
 #else
     return nc_dq::fp16_to_f32(h);
@@ -80,7 +80,7 @@ inline void k4_scale_min_avx2(int j, const uint8_t* s, uint8_t& sc, uint8_t& mn)
 
 float nc_mxfp4_dot_f32_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                  const float* x, int K) noexcept {
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#if defined(__AVX2__) && defined(__FMA__)
     const int n_blocks = K >> 5;
     const __m128i lut_2x = _mm_setr_epi8(
         0, 1, 2, 3, 4, 6, 8, 12,
@@ -119,7 +119,7 @@ float nc_mxfp4_dot_f32_avx2_impl(const uint8_t* packed_row, const uint8_t* scale
 void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_stride,
                                    const uint8_t* scale_base,  size_t scale_stride,
                                    const float* x, int K, float out4[4]) noexcept {
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#if defined(__AVX2__) && defined(__FMA__)
     const int n_blocks = K >> 5;
     const __m128i lut_2x = _mm_setr_epi8(
         0, 1, 2, 3, 4, 6, 8, 12,
@@ -161,7 +161,7 @@ void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_str
 
 void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                       const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept {
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#if defined(__AVX2__) && defined(__FMA__)
     const int n_blocks = K >> 5;
     const __m128i lut_2x = _mm_setr_epi8(
         0, 1, 2, 3, 4, 6, 8, 12,
@@ -209,7 +209,7 @@ void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* 
 // ============================================================================
 
 void nc_quant_f32_to_q8_1_avx2_impl(const float* x, NcCpuActQ8_1* out, int K) noexcept {
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#if defined(__AVX2__) && defined(__FMA__)
     const int nb = K >> 5;
     const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
     const __m256 vmax127 = _mm256_set1_ps(127.0f);
@@ -254,7 +254,7 @@ void nc_quant_f32_to_q8_1_avx2_impl(const float* x, NcCpuActQ8_1* out, int K) no
 
 void nc_q4k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                     int cnt, int K, float* out_m) noexcept {
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#if defined(__AVX2__) && defined(__FMA__)
     const int nsb = K >> 8;
     const __m256i m4 = _mm256_set1_epi8(0x0F);
     float acc[8] = {};
@@ -296,7 +296,7 @@ void nc_q4k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
 
 void nc_q5k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                     int cnt, int K, float* out_m) noexcept {
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#if defined(__AVX2__) && defined(__FMA__)
     const int nsb = K >> 8;
     const __m256i m4 = _mm256_set1_epi8(0x0F);
     const __m256i m1 = _mm256_set1_epi8(0x01);
@@ -342,7 +342,7 @@ void nc_q5k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
 
 void nc_q6k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                     int cnt, int K, float* out_m) noexcept {
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#if defined(__AVX2__) && defined(__FMA__)
     const int nsb = K >> 8;
     const __m256i m4 = _mm256_set1_epi8(0x0F);
     const __m256i m3 = _mm256_set1_epi8(0x03);
@@ -390,7 +390,7 @@ void nc_q6k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
 
 void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                     int cnt, int K, float* out_m) noexcept {
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#if defined(__AVX2__) && defined(__FMA__)
     const int nsb = K >> 8;
     const __m256i m3 = _mm256_set1_epi8(0x03);
     const __m256i m1 = _mm256_set1_epi8(0x01);
@@ -444,7 +444,7 @@ void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
 
 void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                      int cnt, int K, float* out_m) noexcept {
-#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#if defined(__AVX2__) && defined(__FMA__)
     const int nb = K >> 5;
     float acc[8] = {};
     for (int b = 0; b < nb; ++b) {

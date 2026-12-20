@@ -8,7 +8,7 @@
 //   out:  RESUME <n>          prompt tokens served from the cache (only when n > 0)
 //         PP <done> <total> <ms> <tok/s>
 //         T <id>              one per generated token
-//         DONE <gen> <prompt_tokens> <pp_ms> <tg_ms> <finish> <mtp_acc> <mtp_drafted> <reused> <expert_hits> <expert_lookups>
+//         DONE <gen> <prompt_tokens> <pp_ms> <tg_ms> <finish> <reused> <expert_hits> <expert_lookups>
 //
 // Prefix reuse. The attention KV (DSA k/v/indexer keys) is positional and append-only, so a prefix of length L is reused by
 // setting pos = L. The recurrent GDP state (conv tails + SSM, ~28 MiB for all 32 layers) cannot be rolled back, so the engine keeps
@@ -21,10 +21,6 @@ struct NcxCkpt {
     std::vector<int> toks;      // tokens covered by the state (size == pos)
     std::vector<uint8_t> blob;  // per GDP layer: q_conv, k_conv, v_conv, ssm
     uint64_t used = 0;
-    // MTP drafter state (sp-draft): its K/V cells are positional like the trunk KV (cell j = token j+1 paired with the hidden of j), so a
-    // checkpoint only needs the hidden of its last token. mtp_ok == the MTP cells cover exactly [0, toks.size()-1) when it was saved.
-    bool mtp_ok = false;
-    std::vector<uint16_t> hprev;
 };
 
 static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
@@ -43,11 +39,6 @@ static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
         off += ncx_ckpt_layer_bytes();
     }
     c.blob.resize(off);
-    c.mtp_ok = e.mtp.loaded && e.mtp.mpos == e.pos - 1 && e.mtp.mpos >= 0;
-    if (c.mtp_ok) {
-        c.hprev.resize((size_t)H);
-        CK(cudaMemcpyAsync(c.hprev.data(), e.mtp.h_prev, (size_t)H * 2, cudaMemcpyDeviceToHost, e.st));
-    } else c.hprev.clear();
     CK(cudaStreamSynchronize(e.st));
 }
 
@@ -61,10 +52,6 @@ static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
         CK(cudaMemcpyAsync(l.gdp.v_conv, b + (size_t)(DQ + DK) * 6, (size_t)DV * 6, cudaMemcpyHostToDevice, e.st));
         CK(cudaMemcpyAsync(l.gdp.ssm, b + (size_t)(DQ + DK + DV) * 6, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyHostToDevice, e.st));
         off += ncx_ckpt_layer_bytes();
-    }
-    if (e.mtp.loaded && c.mtp_ok && c.hprev.size() == (size_t)H) {
-        CK(cudaMemcpyAsync(e.mtp.h_prev, c.hprev.data(), (size_t)H * 2, cudaMemcpyHostToDevice, e.st));
-        e.mtp.mpos = (int)c.toks.size() - 1;
     }
     CK(cudaStreamSynchronize(e.st));
     e.pos = (int)c.toks.size();
@@ -99,16 +86,8 @@ static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, flo
     return idx[0];
 }
 
-static std::string ncx_pct_decode(const std::string& s) {
-    std::string o;
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == (char)37 && i + 2 < s.size() + 0 && std::isxdigit((unsigned char)s[i + 1]) && std::isxdigit((unsigned char)s[i + 2])) { o.push_back((char)std::strtol(s.substr(i + 1, 2).c_str(), nullptr, 16)); i += 2; }
-        else o.push_back(s[i]);
-    }
-    return o;
-}
-
-static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis) {
+static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) {
+    if (max_ckpts < 1) max_ckpts = 1;
     struct Q {
         std::mutex mu;
         std::condition_variable cv;
@@ -136,10 +115,16 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         { std::lock_guard<std::mutex> lk(q.mu); q.eof = true; }
         q.cv.notify_all();
     });
-    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
-                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d\n",
-                VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
-                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0);
+#if defined(STRATA_USE_HIP)
+    const char* backend_name = "hip";
+#else
+    const char* backend_name = "cuda";
+#endif
+    const int gpu_count = e.peer_dev >= 0 ? 2 : 1;
+    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=%s gpus=%d blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
+                "expert_cache_mib=%d prefix_cache=%d\n",
+                backend_name, gpu_count, VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
+                (int)e.pack.experts.size(), (int)(e.bytes_experts >> 20), prefix_cache ? 1 : 0);
     std::printf("READY %d stop\n", e.max_ctx);
     std::fflush(stdout);
 
@@ -153,9 +138,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (ncx_lcp(cks[i].toks, live, cks[i].toks.size()) < cks[i].toks.size()) cks.erase(cks.begin() + (long)i); else ++i;
         }
     };
-    bool cur_img = false;  // the running request carries images: no checkpoints (token ids do not describe its KV)
     auto add_ckpt = [&]() {
-        if (!prefix_cache || cur_img || e.pos < 16 || live.size() < (size_t)e.pos) return;
+        if (!prefix_cache || e.pos < 16 || live.size() < (size_t)e.pos) return;
         for (auto& c : cks) if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) { c.used = ++clock; return; }
         if ((int)cks.size() >= max_ckpts) {
             size_t v = 0;
@@ -192,8 +176,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int top_k = 0;
         uint64_t seed = 42;
         bool prefill_only = false;
-        std::vector<std::string> image_paths;
-        std::string tok, csv, predcsv;
+        bool has_img = false;
+        std::string tok, csv;
         while (iss >> tok) {
             const size_t eq = tok.find('=');
             if (eq == std::string::npos) { csv = tok; continue; }
@@ -204,28 +188,26 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             else if (k == "top_k") top_k = std::atoi(v.c_str());
             else if (k == "seed") seed = (uint64_t)std::strtoull(v.c_str(), nullptr, 10);
             else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
-            else if (k == "image") image_paths.push_back(ncx_pct_decode(v));
-            else if (k == "predict") predcsv = v;  // nc-fastmtp: predicted output (token ids): a draft source of the verify loop
+            else if (k == "image") has_img = true;
         }
         if (prefill_only) max_new = 0;
+        bool bad_token = false;
         std::vector<int> ids;
         {
             const char* p = csv.c_str();
             char* endp = nullptr;
             while (*p) {
-                long v = std::strtol(p, &endp, 10);
-                if (endp == p) { ids.clear(); break; }
-                ids.push_back((int)v);
+                const long v = std::strtol(p, &endp, 10);
+                if (endp == p) { ids.clear(); bad_token = false; break; }
+                if (v < 0 || v >= VOCAB) { bad_token = true; break; }
+                ids.push_back(static_cast<int>(v));
                 p = endp;
                 if (*p == ',') ++p;
             }
         }
+        if (bad_token) { std::printf("ERR bad_token\n"); std::fflush(stdout); continue; }
         if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
-        {
-            bool bad = false;
-            for (int t : ids) if (t < 0 || t >= VOCAB) { bad = true; break; }
-            if (bad) { std::printf("ERR bad_token\n"); std::fflush(stdout); continue; }
-        }
+        if (has_img) { std::printf("ERR images_not_enabled\n"); std::fflush(stdout); continue; }
         if ((int)ids.size() >= e.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
         std::mt19937_64 rng(seed);
         const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
@@ -233,40 +215,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         // ---- choose the checkpoint to resume from ----
         int reused = 0;
         const NcxCkpt* best = nullptr;
-        const bool has_img = !image_paths.empty();
-        cur_img = has_img;
-        e.img_active = false;
-        if (has_img) {
-            // vision: every image -> merged-grid embeddings, concatenated in the order of the [IMG] (id 10) placeholders of the prompt
-            if (!vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
-            std::vector<uint16_t> all;
-            size_t total = 0;
-            bool bad = false;
-            for (auto& pth : image_paths) {
-                std::vector<float> chw;
-                int ih = 0, iw = 0, gh = 0, gw = 0;
-                std::string verr;
-                std::vector<uint16_t> emb;
-                if (!ncx_load_image_rgb(pth, 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
-                    std::printf("ERR image_failed %s\n", verr.c_str());
-                    bad = true;
-                    break;
-                }
-                total += (size_t)gh * (size_t)gw;
-                all.insert(all.end(), emb.begin(), emb.end());
-            }
-            if (bad) { std::fflush(stdout); continue; }
-            size_t n10 = 0;
-            for (int t : ids) n10 += (t == 10);
-            if (n10 != total) { std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n10, total); std::fflush(stdout); continue; }
-            e.img_emb.swap(all);
-            e.img_count = total;
-            e.img_next = 0;
-            e.img_active = true;
-            cks.clear();   // the KV of an image prompt is not described by token ids alone
-            live.clear();
-        }
-        if (prefix_cache && !has_img) {
+        if (prefix_cache) {
             for (auto& c : cks) {
                 const size_t pc = c.toks.size();
                 if (pc >= ids.size()) continue;
@@ -275,11 +224,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
         }
         const double t0 = now_s();
-        bool mtp_live = e.mtp.loaded && g_serve_spec && !has_img;  // the MTP cells are kept in step through this request
-        bool have_prev = false;
         if (best) {
-            if (!best->mtp_ok) mtp_live = false;
-            have_prev = true;
             ncx_ckpt_restore(e, *best);
             reused = (int)best->toks.size();
             const_cast<NcxCkpt*>(best)->used = ++clock;
@@ -288,7 +233,6 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::printf("RESUME %d\n", reused);
         } else {
             e.reset();
-            e.mtp.mpos = 0;
             live.clear();
             cks.clear();
         }
@@ -298,20 +242,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int o = reused;
         bool stopped = false;
         double last_pp = t0;
-        const int ppc = (mtp_live || has_img) ? tmax : e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        const int ppc = e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
         while (o < n) {
             int T = std::min(ppc, n - o);
             const int to4k = 4096 - (o % 4096);
             if (to4k < T) T = to4k;
             if (ppc > tmax && T <= 8 && o + T < n) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
             e.forward(ids.data() + o, T);
-            if (mtp_live) {
-                Engine::Mtp& mm = e.mtp;
-                if (have_prev) { int t0i = ids[(size_t)o]; mtp_kv_only(e, &t0i, mm.h_prev, 1); }
-                if (T > 1) mtp_kv_only(e, ids.data() + o + 1, e.d_final_h, T - 1);
-                CK(cudaMemcpyAsync(mm.h_prev, e.d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
-                have_prev = true;
-            }
             o += T;
             if (o == n) e.logits(T - 1, 1);
             if (o < n && o % 4096 == 0) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
@@ -327,13 +264,14 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         if (stopped) {
             live.resize((size_t)o);
             prune();
-            std::printf("DONE 0 %d %.2f 0.00 stopped 0 0 %d 0 0\n", n, pp_ms, reused);
+            std::printf("DONE 0 %d %.2f 0.00 stopped %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
+                        (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0));
             std::fflush(stdout);
             continue;
         }
         add_ckpt();  // end of prompt
         if (max_new == 0) {
-            std::printf("DONE 0 %d %.2f 0.00 length 0 0 %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
+            std::printf("DONE 0 %d %.2f 0.00 length %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
                         (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0));
             std::fflush(stdout);
             continue;
@@ -348,59 +286,6 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int gen_cnt = 0;
         const char* finish = "length";
         const double tg0 = now_s();
-        unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
-        // Speculative decode (greedy only): drafts from the client's predicted output and from the history, verified in one window.
-        // Lossless: the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs).
-        if (temp <= 0.f && g_serve_spec) {
-            static Spec2* sp = nullptr;  // costs and acceptance estimates carry over from request to request
-            if (!sp) sp = new Spec2(e);
-            Spec2& S = *sp;
-            S.cfg.use_mtp = mtp_live && e.acfg.spec_mtp;  // the MTP cells are filled during prefill and checkpointed (sp-draft)
-            S.cfg.rho0 = e.acfg.spec_rho0;
-            S.cfg.max_t = e.acfg.spec_max_t;
-            std::vector<int> pred;
-            {
-                const char* p = predcsv.c_str();
-                char* endp = nullptr;
-                while (*p) {
-                    long v = std::strtol(p, &endp, 10);
-                    if (endp == p) break;
-                    if (v < 0 || v >= VOCAB) { pred.clear(); break; }  // a draft outside the vocabulary is dropped (drafts are only guesses)
-                    pred.push_back((int)v);
-                    p = endp;
-                    if (*p == ',') ++p;
-                }
-            }
-            S.set_prediction(pred);
-            S.begin(ids, next);
-            const bool cpu_prev = e.cpu_experts_on;
-            e.cpu_experts_on = false;
-            std::vector<int> emitted;
-            int y = next;
-            std::printf("T %d\n", y);
-            std::fflush(stdout);
-            ++gen_cnt;
-            if (y == 2) finish = "stop";
-            while (std::strcmp(finish, "length") == 0 && gen_cnt < max_new && e.pos + 2 < e.max_ctx) {
-                if (stop_req()) { finish = "stopped"; break; }
-                S.cfg.max_t = std::max(1, std::min(e.acfg.spec_max_t, e.max_ctx - e.pos - 1));
-                bool stop = false;
-                const int n = spec2_cycle(S, y, max_new - gen_cnt, emitted, stop);
-                live.push_back(y);  // y was fed
-                for (int i = 0; i + 1 < n; ++i) live.push_back(emitted[(size_t)i]);  // so were the accepted drafts; the last emitted token is not fed yet
-                for (int i = 0; i < n; ++i) { std::printf("T %d\n", emitted[(size_t)i]); ++gen_cnt; }
-                std::fflush(stdout);
-                if (n <= 0) break;
-                y = emitted.back();
-                if (stop || y == 2) { finish = (y == 2) ? "stop" : "length"; break; }
-            }
-            e.cpu_experts_on = cpu_prev;
-            if (std::getenv("NCX_SPEC_DEBUG")) std::fprintf(stderr, "[ncx] spec end: live %zu pos %d gen %d finish %s mpos %d\n", live.size(), e.pos, gen_cnt, finish, e.mtp.mpos);
-            pred_drafted = S.st.drafted[0]; pred_accepted = S.st.accepted[0];
-            look_drafted = S.st.drafted[1]; look_accepted = S.st.accepted[1];
-            next = -1;
-            if (gen_cnt >= max_new && std::strcmp(finish, "stop") != 0 && std::strcmp(finish, "stopped") != 0) finish = "length";
-        }
         while (next >= 0 && gen_cnt < max_new) {
             if (stop_req()) { finish = "stopped"; break; }
             std::printf("T %d\n", next);
@@ -415,13 +300,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;
         add_ckpt();  // end of generation (covers the prompt and every token fed back)
-        // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's
-        // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)
-        std::printf("DONE %d %d %.2f %.2f %s 0 0 %d %llu %llu %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, reused, (unsigned long long)(e.tier.hits - h0),
-                    (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0), pred_drafted, pred_accepted);
-        if (look_drafted || pred_drafted)
-            std::fprintf(stderr, "[ncx] spec: pred %llu/%llu accepted, lookup %llu/%llu accepted, %d tokens in %.0f ms\n", pred_accepted, pred_drafted, look_accepted, look_drafted,
-                         gen_cnt, tg_ms);
+        std::printf("DONE %d %d %.2f %.2f %s %d %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, reused, (unsigned long long)(e.tier.hits - h0),
+                    (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0));
         std::fflush(stdout);
     }
     rd.detach();

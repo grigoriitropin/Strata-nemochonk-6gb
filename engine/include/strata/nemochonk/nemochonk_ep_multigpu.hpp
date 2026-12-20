@@ -176,7 +176,7 @@ enum class TransportPrecision : uint8_t {
 
 struct EpTransportOptions {
     uint32_t           world_size       = 1u; // 1, 2, or 4
-    uint32_t           max_rows         = kMaxBatchVerifyRows; // 64
+    uint32_t           max_rows         = kMaxBatchRows; // 64
     uint32_t           dim              = 3072u;
     uint32_t           latent_dim       = 768u;
     TransportKind      transport_kind   = TransportKind::SimInProcess;

@@ -4,7 +4,7 @@ tools/nemochonk_pack_audit.py
 
 Zero-day Strata `.strata v1.2 / v3.1` pack auditor, R2 release-directory
 verifier, and live `/v1/chat/completions` quality-gate regression harness for
-`NemoChonk-Nano-95B-A7B` (`Ultra`, `Compact`, `DMTP5`, `Vision`).
+`NemoChonk-Nano-95B-A7B` (`Ultra`, `Compact`).
 
 100% first-party Strata Python tool (standard library only; optional `zstandard`
 or Python 3.14 `compression.zstd` with pure-Python RFC 8878 stored/RLE fallback
@@ -36,7 +36,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 MAGIC_V12 = b"STRATA\x00\x01"
 MAGIC_SELFCHECK = b"STCHK31\x00"
-MAGIC_DMTP5 = b"DMTP5V31"
 PAGE_ALIGN = 16384
 TENSOR_ALIGN = 256
 NUM_SECTIONS = 6
@@ -46,29 +45,21 @@ SHA_CHUNK_BYTES = 4 * 1024 * 1024
 SEC_STRUCT = struct.Struct("<QQ32sIIQ")
 EXP_STRUCT = struct.Struct("<HBBHHQIIII")
 STRP_STRUCT = struct.Struct("<HHffI")
-DMTP5_STRUCT = struct.Struct("<8sIIIIIIffII16s")
 CHK_STRUCT = struct.Struct("<8sII")
 
 PROFILE_NAMES = {
     0: "TieredCore",
     1: "UnifiedCore",
-    3: "VisionShard",
-    4: "DrafterShard",
 }
 
 # (profile, architecture) -> (kind, real). The real release packs use the
-# `nemochonk_mistral5_*` / `nemochonk_pixtral_*` tags (the real DMTP5 pack is header
-# profile 0); the synthetic CTest fixtures use the older `nemochonk_*_v31` tags.
+# `nemochonk_mistral5_*` tag; the synthetic CTest fixtures use the older
+# `nemochonk_*_v31` tag.
 ARCH_RULES = {
     (0, "nemochonk_mistral5_nano_95b_a7b"): ("core", True),
     (1, "nemochonk_mistral5_nano_95b_a7b"): ("core", True),
-    (0, "nemochonk_mistral5_nano_95b_a7b_dmtp5"): ("drafter", True),
-    (4, "nemochonk_mistral5_nano_95b_a7b_dmtp5"): ("drafter", True),
-    (3, "nemochonk_pixtral_vision_30l"): ("vision", True),
     (0, "nemochonk_nano_v31"): ("core", False),
     (1, "nemochonk_nano_v31"): ("core", False),
-    (3, "nemochonk_vision_v31"): ("vision", False),
-    (4, "nemochonk_dmtp5_v31"): ("drafter", False),
 }
 
 
@@ -822,8 +813,6 @@ def audit_strata_file(
         mp = manifest.get("profile")
         if isinstance(mp, int) and not isinstance(mp, bool) and mp != profile:
             report["errors"].append(f"Manifest profile {mp} does not match header profile {profile}")
-        if isinstance(mp, str) and (("VISION" in mp) != (profile == 3)):
-            report["errors"].append(f"Manifest profile {mp!r} does not match header profile {profile}")
 
     trunk_tensors = manifest.get("trunk_tensors") if isinstance(manifest.get("trunk_tensors"), list) else []
     trunk_map = {t["name"]: t for t in trunk_tensors if isinstance(t, dict) and isinstance(t.get("name"), str)}
@@ -847,13 +836,6 @@ def audit_strata_file(
             report["vocab_size"] = rows.pop()
     elif kind == "core":
         report["errors"].append("Core pack manifest has neither 'vocab_size' nor tok_embeddings / output.weight")
-    elif profile == 4:
-        sv = _find_manifest_key(manifest, "screen_vocab_size")
-        if sv is None and isinstance(manifest.get("dmtp5"), dict):
-            sv = manifest["dmtp5"].get("screen_vocab_size")
-        if isinstance(sv, int) and sv > 0:
-            report["vocab_size"] = sv
-
     sec1_len = sum(p["sections"][1]["byte_length"] for p in parts)
     sec2_len = sum(p["sections"][2]["byte_length"] for p in parts)
     sec3_len = sum(p["sections"][3]["byte_length"] for p in parts)
@@ -931,14 +913,14 @@ def audit_strata_file(
         raw_e8p = _read_unified_range(parts, 1, trunk_map["sq.e8p_tables"]["offset"], 2048)
         e8p_tab = [tuple(raw_e8p[i * 8 : (i + 1) * 8]) for i in range(256)]
 
-    if kind == "core" or (kind == "drafter" and real_pack):
+    if kind == "core":
         if sec1_len == 0:
             report["errors"].append("Core pack missing non-empty Section 1 trunk arena")
 
         n_moe = _find_first_present(manifest, ("n_moe_layers", "num_moe_layers", "num_physical_layers"))
         n_exp = _find_first_present(manifest, ("n_experts", "num_experts_per_layer", "num_experts"))
         if n_moe is None:
-            # Real DMTP5 pack: no layer-count key; one MoE layer (`mtp_layers.0.router_biases`)
+            # Pack without a layer-count key: the `.router_biases` tensors name the MoE layers
             rb = [t for t in trunk_tensors if isinstance(t, dict) and str(t.get("name", "")).endswith(".router_biases")]
             if rb:
                 n_moe = len(rb)
@@ -1084,115 +1066,6 @@ def audit_strata_file(
             tre = manifest.get("total_routed_experts")
             if tre is not None and isinstance(n_moe, int) and isinstance(n_exp, int) and tre != n_moe * n_exp:
                 report["errors"].append(f"total_routed_experts={tre} but the directory has {n_moe * n_exp}")
-
-        if kind == "drafter" and real_pack:
-            for req in ("mtp_norm_e.weight", "mtp_norm_h.weight", "mtp_linear.weight", "mtp_norm.weight",
-                        "mtp_layers.0.attention.wq.weight", "mtp_layers.0.attention.wk.weight",
-                        "mtp_layers.0.attention.wv.weight", "mtp_layers.0.attention.wo.weight",
-                        "mtp_layers.0.gate.weight", "mtp_layers.0.router_biases",
-                        "mtp_layers.0.shared_experts.w1.weight", "mtp_layers.0.shared_experts.w2.weight",
-                        "dmtp5.slot_pos_emb", "dmtp5.lora_A", "dmtp5.lora_B", "dmtp5.W_tree",
-                        "dmtp5.conf_head.weight", "dmtp5.conf_head.bias", "sq.e8p_tables"):
-                if req not in trunk_map:
-                    report["errors"].append(f"DMTP5 pack missing trunk tensor {req!r}")
-            hot = manifest.get("hot_mxfp4_experts")
-            cold = manifest.get("cold_s2_e8p_experts")
-            hot_ids = manifest.get("hot_expert_ids")
-            n_dir = (n_moe * n_exp) if isinstance(n_moe, int) and isinstance(n_exp, int) else -1
-            if not isinstance(hot, int) or not isinstance(cold, int) or not isinstance(hot_ids, list) or \
-                    hot + cold != n_dir or len(hot_ids) != hot:
-                report["errors"].append(f"DMTP5 manifest hot/cold expert counts do not add up to the directory ({n_dir})")
-            elif sec3_len > 0:
-                s3_raw = _read_unified_section(parts, 3)
-                hot_set = set(hot_ids)
-                for i in range(n_dir):
-                    eid, c1, c2 = EXP_STRUCT.unpack_from(s3_raw, i * 32)[:3]
-                    want = CODEC_MXFP4 if eid in hot_set else CODEC_S2_E8P
-                    if c1 != want or c2 != want:
-                        report["errors"].append(f"DMTP5 expert {eid} codec does not match its hot/cold class")
-                        break
-            # Section 2 is a bare float32[n_experts] MTP routing prior that sums to 1
-            if n_dir > 0 and sec2_len >= 4 * n_dir and not sec2_items:
-                prior = struct.unpack_from(f"<{n_dir}f", _read_unified_range(parts, 2, 0, 4 * n_dir))
-                if any((not math.isfinite(p)) or p < 0.0 or p > 1.0 for p in prior) or abs(sum(prior) - 1.0) > 1e-3:
-                    report["errors"].append(f"DMTP5 Section 2 routing prior is not a float32[{n_dir}] distribution (sum={sum(prior)})")
-            else:
-                report["errors"].append("DMTP5 Section 2 does not hold the float32 routing prior")
-
-    elif profile == 3:
-        if real_pack:
-            nl = manifest.get("num_hidden_layers")
-            pre = "vision_encoder.transformer.layers."
-            lids = {t["name"][len(pre):].split(".", 1)[0] for t in trunk_tensors
-                    if isinstance(t, dict) and str(t.get("name", "")).startswith(pre)}
-            if nl != len(lids):
-                report["errors"].append(f"Vision num_hidden_layers={nl} but Section 1 holds {len(lids)} encoder layers")
-        if sec1_len == 0:
-            report["errors"].append("VisionShard missing non-empty Section 1")
-        else:
-            vis_tensors = trunk_tensors if trunk_tensors else (
-                manifest.get("tensors") if isinstance(manifest.get("tensors"), list) else []
-            )
-            if not vis_tensors:
-                report["errors"].append("VisionShard manifest declares 0 tensors")
-            else:
-                for vt in vis_tensors:
-                    if not isinstance(vt, dict):
-                        continue
-                    off = vt.get("offset", -1)
-                    byt = vt.get("bytes", -1)
-                    if not isinstance(off, int) or not isinstance(byt, int) or off < 0 or byt <= 0 or off + byt > sec1_len:
-                        report["errors"].append(f"VisionShard tensor {vt.get('name')!r} out of Section 1 bounds")
-                        break
-
-    elif profile == 4:
-        if sec1_len == 0 or sec2_len == 0:
-            report["errors"].append("DrafterShard requires non-empty Section 1 and Section 2")
-        for req_name in ("dmtp5.header", "dmtp5.lora_A", "dmtp5.lora_B", "dmtp5.litetree_proj"):
-            if req_name not in trunk_map:
-                report["errors"].append(f"DrafterShard missing required '{req_name}' in Section 1")
-        d5_vocab = None
-        if "dmtp5.header" in trunk_map:
-            hm = trunk_map["dmtp5.header"]
-            if hm.get("bytes") != 64:
-                report["errors"].append(f"DrafterShard 'dmtp5.header' must be 64 bytes (got {hm.get('bytes')})")
-            else:
-                raw_d5 = _read_unified_range(parts, 1, hm["offset"], 64)
-                magic_d5, ver, nslots, lrank, _, svocab, _, _, _, lpdim, _, _ = DMTP5_STRUCT.unpack(raw_d5)
-                if magic_d5 != MAGIC_DMTP5:
-                    report["errors"].append(f"DrafterShard 'dmtp5.header' magic mismatch: {magic_d5!r}")
-                if ver != 310:
-                    report["errors"].append(f"DrafterShard 'dmtp5.header' version={ver} (expected 310)")
-                if nslots == 0 or lrank == 0 or svocab == 0 or lpdim == 0:
-                    report["errors"].append("DrafterShard 'dmtp5.header' contains zero dimension field")
-                d5_vocab = svocab
-                if report["vocab_size"] is None:
-                    report["vocab_size"] = svocab
-
-        if "dmtp5.screen_head.weight" not in sec2_map:
-            report["errors"].append("DrafterShard missing required 'dmtp5.screen_head.weight' in Section 2")
-        else:
-            sm = sec2_map["dmtp5.screen_head.weight"]
-            fmt = sm.get("format") or sm.get("dtype") or sm.get("codec")
-            cid = sm.get("code_id")
-            if cid != CODEC_MXFP4 and str(fmt).upper() != "MXFP4":
-                report["errors"].append(f"DrafterShard 'dmtp5.screen_head.weight' must use MXFP4 (got {fmt!r})")
-            else:
-                report["codec_histogram"]["MXFP4"] = report["codec_histogram"].get("MXFP4", 0) + 1
-            shp = sm.get("shape")
-            if isinstance(shp, list) and len(shp) >= 2:
-                rows, cols = int(shp[0]), int(shp[-1])
-                if d5_vocab is not None and rows != d5_vocab:
-                    report["errors"].append(
-                        f"DrafterShard 'dmtp5.screen_head.weight' rows={rows} mismatches dmtp5.screen_vocab_size={d5_vocab}"
-                    )
-                if cols <= 0 or cols % 32 != 0:
-                    report["errors"].append(f"DrafterShard 'dmtp5.screen_head.weight' cols={cols} not multiple of 32")
-                exp_b = (rows * cols) // 2 + (rows * cols) // 32
-                if sm.get("bytes") != exp_b:
-                    report["errors"].append(
-                        f"DrafterShard 'dmtp5.screen_head.weight' bytes={sm.get('bytes')} != expected {exp_b}"
-                    )
 
     # Section 5 STCHK31\0 golden vector verification when present
     if sec5_len > 0:
@@ -1408,10 +1281,6 @@ def audit_release_dir(
          ("nemochonk_mistral5_nano_95b_a7b", "nemochonk_nano_v31")),
         ("Compact", "NemoChonk-Nano-95B-A7B-Compact", (0, 1),
          ("nemochonk_mistral5_nano_95b_a7b", "nemochonk_nano_v31")),
-        ("DMTP5", "NemoChonk-Nano-95B-A7B-DMTP5", (0, 4),
-         ("nemochonk_mistral5_nano_95b_a7b_dmtp5", "nemochonk_dmtp5_v31")),
-        ("Vision", "NemoChonk-Nano-95B-A7B-Vision", (3,),
-         ("nemochonk_pixtral_vision_30l", "nemochonk_vision_v31")),
     ]
     report["notes"] = []
 
@@ -1431,9 +1300,6 @@ def audit_release_dir(
             res["ok"] = False
         if res["arch"] not in exp_arch:
             res["errors"].append(f"{label} shard arch={res['arch']!r} not in expected {exp_arch!r}")
-            res["ok"] = False
-        if label == "DMTP5" and res.get("kind") not in ("drafter", None):
-            res["errors"].append(f"DMTP5 shard is not a drafter pack (kind={res.get('kind')!r})")
             res["ok"] = False
         report["shards"][label] = res
         for pp in res["part_paths"]:
@@ -1903,7 +1769,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Strata NemoChonk-Nano-95B-A7B Zero-Day Pack Auditor & Quality Gate")
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--file", help="Audit a single .strata (or -01.strata multipart) file")
-    mode.add_argument("--release-dir", help="Audit a full R2/local release folder (Ultra, Compact, DMTP5, Vision)")
+    mode.add_argument("--release-dir", help="Audit a full R2/local release folder (Ultra, Compact)")
     mode.add_argument("--quality-gate-endpoint", help="Run live HTTP /v1/chat/completions quality gates")
     ap.add_argument("--verify-sha256", action="store_true", help="Stream-verify every section (and SHA256SUMS.txt) digest")
     ap.add_argument("--strict", action="store_true", help="Treat warnings as errors and enforce strict release invariants")

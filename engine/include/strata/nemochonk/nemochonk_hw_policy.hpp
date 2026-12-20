@@ -26,7 +26,6 @@ namespace strata::nemochonk {
 inline constexpr uint32_t kBlackwellS32ToF32BiasBits     = 0x4B400000u; // 12582912.0f (S32->F32 bias trick)
 inline constexpr uint32_t kPascalVramReserveMib          = 384u;
 inline constexpr uint32_t kDiscreteBaseVramReserveMib    = 544u;
-inline constexpr uint32_t kWddmRuntimeReserveOverheadMib = 256u;
 inline constexpr uint32_t kAdaL2CachePinMib              = 72u;
 inline constexpr uint32_t kBlackwellL2CachePinMib        = 96u;
 inline constexpr uint32_t kStrixHaloMallBypassMib        = 32u;
@@ -40,7 +39,6 @@ enum class BackendVendor : uint8_t {
     Unknown    = 0,
     NvidiaCuda = 1,
     AmdHip     = 2,
-    AppleMetal = 3,
     IntelSycl  = 4,
     HostSim    = 5,
 };
@@ -59,7 +57,6 @@ enum class MatrixIsaKind : uint8_t {
     HipRdna2Dot4Dpp                = 10,
     HipRdna3WmmaIu8W32             = 11,
     HipRdna4WmmaFp8Iu8W32          = 12,
-    MetalSimdgroup8x8              = 13,
     SyclXeXmx8x16x32               = 14,
     HostSimFallback                = 15,
 };
@@ -76,7 +73,6 @@ enum class GraphExecutionMode : uint8_t {
     CudaGraphStandard      = 1,
     CudaGraphConditionalIf = 2, // cudaGraphCondTypeIf
     HipGraphWarmupPadZero  = 3,
-    MetalCommandBuffer     = 4,
     LevelZeroCommandGraph  = 5,
     HostSimReplay          = 6,
 };
@@ -135,10 +131,6 @@ struct HardwareCapabilityProfile {
     bool               amdgpu_sysfs_vram_required   = false;
     bool               hip_graph_warmup_pad_zero    = false;
     uint32_t           mall_bypass_mib              = 0u;
-
-    // Apple Silicon Metal traits
-    bool               metal_shared_zero_copy_16k   = false;
-    bool               metal_simdgroup_8x8          = false;
 
     // Intel SYCL / Level Zero traits
     bool               sycl_sg16_mandatory          = false;
@@ -234,15 +226,14 @@ AmdgpuSysfsVramInfo read_linux_amdgpu_sysfs_vram_at(
 ///   - 0 on UMA targets (no stacked VRAM floor + RAM reserve) and HostSimGpu
 ///   - 384 MiB base on Pascal (plus WDDM runtime overhead on Windows)
 ///   - 544 MiB base on modern discrete GPUs (plus WDDM runtime overhead on Windows)
-uint64_t compute_vram_reserve_bytes(TargetArchFamily arch, bool is_windows_wddm) noexcept;
+uint64_t compute_vram_reserve_bytes(TargetArchFamily arch) noexcept;
 
 /// Computes usable memory budget for tiering without double-stacking VRAM floor + RAM reserve on UMA.
 uint64_t compute_unified_memory_budget_bytes(
     TargetArchFamily arch,
     uint64_t         total_physical_bytes,
     uint64_t         avail_physical_bytes,
-    uint64_t         os_ram_reserve_bytes,
-    bool             is_windows_wddm) noexcept;
+    uint64_t         os_ram_reserve_bytes) noexcept;
 
 /// Reclaims freed process working set pages (Windows EmptyWorkingSet / SetProcessWorkingSetSizeEx,
 /// Linux glibc malloc_trim, macOS malloc_zone_pressure_relief), powering `POST /v1/trim`.

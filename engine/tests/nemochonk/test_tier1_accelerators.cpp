@@ -915,7 +915,6 @@ void test_blackwell_mxfp4_gemm() {
     BlackwellGemmOptions bw_opts{};
     bw_opts.target_arch                = TargetArchFamily::CudaBlackwellSm100_120;
     bw_opts.m_blackwell_threshold      = 16u;
-    bw_opts.enable_hopper_tma_pingpong = true;
 
     const BlackwellGemmTelemetry t_bw = BlackwellMxfp4BlockScaleGemm::gemm(
         stream, W_mxfp4.data(), A_f32.data(), C_bw.data(), M, N, K, bw_opts
@@ -948,7 +947,7 @@ void test_blackwell_mxfp4_gemm() {
     CHECK(max_rel_inf < 2.5e-2);
     CHECK(frob_rel < 3.0e-2);
 
-    // Check automatic fallback for M < 16 and pre-Blackwell architectures
+    // Check automatic fallback for M < 16 and pre-Blackwell architectures (Hopper uses the same INT8 isomorphism path as Ada)
     std::vector<float> C_m8(8u * N, 0.0f);
     const auto t_m8 = BlackwellMxfp4BlockScaleGemm::gemm(
         stream, W_mxfp4.data(), A_f32.data(), C_m8.data(), 8u, N, K, bw_opts
@@ -963,8 +962,7 @@ void test_blackwell_mxfp4_gemm() {
         stream, W_mxfp4.data(), A_f32.data(), C_hop.data(), M, N, K, hopper_opts
     );
     stream.synchronize();
-    CHECK(t_hop.path == GemmExecPath::HopperTmaPingPongInt8);
-    CHECK(t_hop.used_tma_pingpong);
+    CHECK(t_hop.path == GemmExecPath::Int8Isomorphism2xE2m1);
 
     BlackwellGemmOptions ada_opts = bw_opts;
     ada_opts.target_arch = TargetArchFamily::CudaAdaSm89;
@@ -975,7 +973,7 @@ void test_blackwell_mxfp4_gemm() {
     stream.synchronize();
     CHECK(t_ada.path == GemmExecPath::Int8Isomorphism2xE2m1);
 
-    std::printf("  [PASS] BlackwellMxfp4BlockScaleGemm (Blackwell MXFP4xMXFP8 + Hopper TMA & 2*E2M1 INT8 fallback)\n");
+    std::printf("  [PASS] BlackwellMxfp4BlockScaleGemm (Blackwell MXFP4xMXFP8 + 2*E2M1 INT8 fallback)\n");
 }
 
 } // namespace

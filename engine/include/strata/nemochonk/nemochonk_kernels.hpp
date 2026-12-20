@@ -133,86 +133,6 @@ STRATA_NC_HD constexpr DeviceTraits compiled_device_traits() noexcept {
 #endif
 }
 
-// Blackwell `sm_120/121` 0x4B400000 S32->F32 bias conversion (`0.0 ULP` for |x| <= 4,194,303)
-STRATA_NC_HD float s32_to_f32_bias_0x4b400000(int32_t x) noexcept {
-    if (x >= -4194304 && x <= 4194303) {
-        const uint32_t biased = 0x4B400000u + static_cast<uint32_t>(x);
-#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && !defined(NEMOCHONK_SIM_GPU)
-        return __uint_as_float(biased) - 12582912.0f;
-#else
-        return std::bit_cast<float>(biased) - 12582912.0f;
-#endif
-    }
-    return static_cast<float>(x);
-}
-
-// Blackwell `sm_120/121` W4A8 (`mxf8f6f4`) block-scale MMA descriptor
-struct Mxf4BlockScaleDesc {
-    uint32_t scale_a_ue8m0_packed = 0x7F7F7F7Fu;
-    uint32_t scale_b_ue8m0_packed = 0x7F7F7F7Fu;
-    uint16_t byte_id_a            = 0u;
-    uint16_t thread_id_a          = 0u;
-    uint16_t byte_id_b            = 0u;
-    uint16_t thread_id_b          = 0u;
-};
-
-STRATA_NC_HD constexpr Mxf4BlockScaleDesc make_mxf4_scale_desc(
-    uint8_t sa0, uint8_t sa1, uint8_t sb0, uint8_t sb1,
-    uint16_t bid_a = 0u, uint16_t tid_a = 0u, uint16_t bid_b = 0u, uint16_t tid_b = 0u
-) noexcept {
-    Mxf4BlockScaleDesc d{};
-    d.scale_a_ue8m0_packed = static_cast<uint32_t>(sa0) | (static_cast<uint32_t>(sa1) << 8) | 0x7F7F0000u;
-    d.scale_b_ue8m0_packed = static_cast<uint32_t>(sb0) | (static_cast<uint32_t>(sb1) << 8) | 0x7F7F0000u;
-    d.byte_id_a = bid_a;
-    d.thread_id_a = tid_a;
-    d.byte_id_b = bid_b;
-    d.thread_id_b = tid_b;
-    return d;
-}
-
-#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && !defined(NEMOCHONK_SIM_GPU)
-__device__ __forceinline__ void mma_mxf8f6f4_m16n8k64_e4m3_e2m1(
-    float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], const float (&c)[4],
-    const Mxf4BlockScaleDesc& desc
-) noexcept {
-#if __CUDA_ARCH__ >= 1200 && defined(NEMOCHONK_ENABLE_PTX_MXF4)
-#error "NEMOCHONK_ENABLE_PTX_MXF4: this asm is WRONG and has never been compiled or run. Dense kind::mxf8f6f4 is m16n8k32 (PTX ISA), not m16n8k64 (k64 belongs to kind::mxf4 / mxf4nvf4), and e2m1 operands of mxf8f6f4 sit in 8-bit containers (4 padded bits), not packed two per byte. The working, unit-tested form is nc_mma_mxfp8_m16n8k32 in nc_kernels.cu (e4m3 x e4m3, e2m1 weights converted to e4m3 through a LUT). Rewrite this helper and its callers in nemochonk_tier1_accel.cu against that before enabling the macro (sp-trunk 12-19 review item 3)."
-    const uint32_t bid_a = desc.byte_id_a, tid_a = desc.thread_id_a;
-    const uint32_t bid_b = desc.byte_id_b, tid_b = desc.thread_id_b;
-    asm volatile(
-        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k64.row.col.f32.e4m3.e2m1.f32.ue8m0 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13}, %14, {%15,%16}, %17, {%18,%19};\n"
-        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
-          "r"(b[0]), "r"(b[1]),
-          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]),
-          "r"(desc.scale_a_ue8m0_packed), "r"(bid_a), "r"(tid_a),
-          "r"(desc.scale_b_ue8m0_packed), "r"(bid_b), "r"(tid_b)
-    );
-#else
-    (void)a; (void)b; (void)desc;
-    d[0] = c[0]; d[1] = c[1]; d[2] = c[2]; d[3] = c[3];
-#endif
-}
-
-__device__ __forceinline__ void mma_s8_m16n8k32(
-    int32_t (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], const int32_t (&c)[4]
-) noexcept {
-#if __CUDA_ARCH__ >= 800
-    asm volatile(
-        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
-        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
-          "r"(b[0]), "r"(b[1]),
-          "r"(c[0]), "r"(c[1]), "r"(c[2]), "r"(c[3])
-    );
-#else
-    (void)a; (void)b;
-    d[0] = c[0]; d[1] = c[1]; d[2] = c[2]; d[3] = c[3];
-#endif
-}
-#endif // __CUDA_ARCH__
-
 // Exact 2xE2M1 LUT (`{0, +-1, +-2, +-3, +-4, +-6, +-8, +-12}`) unpack via Ada `3x prmt.b32`
 // (`__byte_perm`) or AMD `__builtin_amdgcn_perm`, with bit-exact host C++20 equivalent.
 STRATA_NC_HD uint32_t unpack_4xe2m1_to_s8x4_prmt3(uint16_t nibbles_4) noexcept {
@@ -242,35 +162,6 @@ STRATA_NC_HD uint32_t unpack_4xe2m1_to_s8x4_prmt3(uint16_t nibbles_4) noexcept {
     }
     return out;
 #endif
-}
-
-// Ampere `sm_80/86` FP16 E2M1 unpack with `65504.0f` FP16 scale overflow guard.
-// Factors out any exponent overflow into `overflow_post_scale` so FP16 operands never saturate to Inf.
-STRATA_NC_HD void unpack_e2m1_with_fp16_guard(
-    uint8_t nib_pair,
-    uint8_t ue8m0,
-    float& out_w0_f16_safe,
-    float& out_w1_f16_safe,
-    float& overflow_post_scale
-) noexcept {
-    static constexpr float kE2m1[16] = {
-        +0.0f, +0.5f, +1.0f, +1.5f, +2.0f, +3.0f, +4.0f, +6.0f,
-        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-    };
-    const float w0 = kE2m1[nib_pair & 0x0Fu];
-    const float w1 = kE2m1[(nib_pair >> 4) & 0x0Fu];
-    const float raw_sc = (ue8m0 == 255u) ? 0.0f : std::ldexp(1.0f, static_cast<int>(ue8m0) - 127);
-    constexpr float kMaxF16SafeScale = 65504.0f / 6.0f; // 10917.33f prevents 6.0 * scale > 65504.0f
-    if (raw_sc > kMaxF16SafeScale) {
-        const float ratio = raw_sc / 4096.0f;
-        out_w0_f16_safe = w0 * 4096.0f;
-        out_w1_f16_safe = w1 * 4096.0f;
-        overflow_post_scale = ratio;
-    } else {
-        out_w0_f16_safe = w0 * raw_sc;
-        out_w1_f16_safe = w1 * raw_sc;
-        overflow_post_scale = 1.0f;
-    }
 }
 
 // AMD RDNA3/4 MALL-bypass nontemporal load helper
@@ -948,7 +839,6 @@ void gdp_conv1d_silu_l2_prep(
     float*                decay_out,     // [M, H]
     float*                conv_pending,  // [conv_channels, 3] (single-slot sequential/decode)
     uint32_t              M,
-    const int8_t*         conv4_taps_flat = nullptr, // Optional [M, 4] tree taps
     const uint8_t*        active_mask     = nullptr
 );
 
@@ -1021,7 +911,6 @@ void gdp_sublayer_forward(
     uint32_t              M,
     bool                  single_slot_contiguous = true,
     const uint8_t*        active_mask = nullptr,
-    const int8_t*         conv4_taps_flat = nullptr,
     GdpLazyCommitToken*   lazy_token = nullptr,
     const uint8_t*        e8p_table = nullptr,
     const CodecOps*       codec_ops = nullptr
@@ -1139,7 +1028,6 @@ struct DsaWorkspace {
     std::vector<int32_t>  topk_indices; // [M, dsa_topk]
     std::vector<uint32_t> topk_counts;  // [M]
     std::vector<uint32_t> row_kv_lens;  // [M]
-    std::vector<uint32_t> tree_prefix;  // [M]
 
     void ensure(uint32_t max_rows, const ModelConfig& cfg) {
         const size_t mr = max_rows;
@@ -1155,7 +1043,6 @@ struct DsaWorkspace {
         if (topk_indices.size() < mr * cfg.dsa_topk) topk_indices.resize(mr * cfg.dsa_topk, -1);
         if (topk_counts.size() < mr) topk_counts.resize(mr, 0u);
         if (row_kv_lens.size() < mr) row_kv_lens.resize(mr, 0u);
-        if (tree_prefix.size() < mr) tree_prefix.resize(mr, 0u);
     }
 };
 
@@ -1178,9 +1065,6 @@ void dsa_lightning_select_topk(
     DsaWorkspace&         ws,
     uint32_t              M,
     const uint8_t*        active_mask     = nullptr,
-    const uint8_t*        causal_mask_8x8 = nullptr, // Optional [8, 8] tree causal mask
-    const uint32_t*       tree_node_ids   = nullptr, // Optional [M] node index in 0..7
-    const uint32_t*       tree_prefix_len = nullptr, // Optional [M] pre-tree KV length
     const uint8_t*        e8p_table       = nullptr,
     const CodecOps*       codec_ops       = nullptr
 );
@@ -1196,10 +1080,7 @@ void mqa_latent512_chunk64_attend(
     const uint32_t*       topk_counts,   // [M]
     float*                attn_out,      // [M, dsa_q_heads * dsa_head_dim]
     uint32_t              M,
-    const uint8_t*        active_mask     = nullptr,
-    const uint8_t*        causal_mask_8x8 = nullptr,
-    const uint32_t*       tree_node_ids   = nullptr,
-    const uint32_t*       tree_prefix_len = nullptr
+    const uint8_t*        active_mask     = nullptr
 );
 
 void dsa_sublayer_forward(
@@ -1213,10 +1094,7 @@ void dsa_sublayer_forward(
     float*                u_mix,         // [M, dim]
     DsaWorkspace&         ws,
     uint32_t              M,
-    bool                  single_slot_contiguous = true,
     const uint8_t*        active_mask     = nullptr,
-    const uint8_t*        causal_mask_8x8 = nullptr,
-    const uint32_t*       tree_node_ids   = nullptr,
     const uint8_t*        e8p_table       = nullptr,
     const CodecOps*       codec_ops       = nullptr
 );

@@ -27,18 +27,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
-# Strata #585: link shared CUDA runtime on MSVC to prevent LNK2005 duplicate cudart symbols in CUDA 12/13
-if(MSVC AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
-  set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
-endif()
-
-# Strata #4023: remember whether the caller explicitly supplied CMAKE_CUDA_ARCHITECTURES or ENV{CUDAARCHS}
-# BEFORE enable_language(CUDA), because CMake fills an unset variable with nvcc's default.
-set(_nc_arch_user_set OFF)
-if((DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "") OR DEFINED ENV{CUDAARCHS})
-  set(_nc_arch_user_set ON)
-endif()
-
 # AMD wave32 (RDNA3 gfx1100 and later): the .cu sources compile as HIP through engine/include/strata/hip_compat,
 # which maps the CUDA runtime, cuBLAS and bfloat16 names onto HIP and hipBLAS.  Standalone builds only.
 option(NEMOCHONK_HIP "Build strata-nemochonk for AMD GPUs through HIP (standalone build)" OFF)
@@ -56,37 +44,32 @@ if(NEMOCHONK_HIP)
   find_package(hip REQUIRED)
   find_package(hipblas REQUIRED)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-elseif(_nc_standalone)
-  if(NOT _nc_arch_user_set)
-    # Seed with baseline sm_75..89 before enable_language(CUDA), then upgrade to full version-matched list below
-    set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89" CACHE STRING "CUDA SM architectures")
+  message(STATUS "strata-nemochonk: HIP ${hip_VERSION} targets = ${CMAKE_HIP_ARCHITECTURES}")
+else()
+  # Both entry points must check for overrides before CMake caches nvcc's default.
+  set(_nc_auto_archs OFF)
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
+    set(_nc_auto_archs ON)
   endif()
   enable_language(CUDA)
-endif()
-
-find_package(Threads REQUIRED)
-if(NOT NEMOCHONK_HIP)
-  find_package(CUDAToolkit REQUIRED)
-endif()
-
-# Compute target CUDA architecture list when standalone and caller did not override
-set(_nc_target_cuda_archs "")
-if(NEMOCHONK_HIP)
-  message(STATUS "strata-nemochonk: HIP ${hip_VERSION} targets = ${CMAKE_HIP_ARCHITECTURES}")
-elseif(_nc_standalone AND NOT _nc_arch_user_set)
-  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
-    set(_nc_target_cuda_archs "75;80;86;89;90;120a")
-  elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.0")
-    set(_nc_target_cuda_archs "75;80;86;89;90")
-  elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "11.8")
-    set(_nc_target_cuda_archs "75;80;86;89")
-  else()
-    set(_nc_target_cuda_archs "75;80;86")
+  if(_nc_auto_archs)
+    set(_nc_archs 75 80 86)
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "11.8")
+      list(APPEND _nc_archs 89)
+    endif()
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.0")
+      list(APPEND _nc_archs 90)
+    endif()
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
+      list(APPEND _nc_archs 120a)
+    endif()
+    # Persist the complete list so reconfiguring the same tree keeps the same targets.
+    set(CMAKE_CUDA_ARCHITECTURES "${_nc_archs}" CACHE STRING "CUDA SM architectures" FORCE)
   endif()
-  message(STATUS "strata-nemochonk: CUDA ${CMAKE_CUDA_COMPILER_VERSION} auto multi-SM architectures = ${_nc_target_cuda_archs}")
-else()
-  message(STATUS "strata-nemochonk: CUDA ${CMAKE_CUDA_COMPILER_VERSION} using CMAKE_CUDA_ARCHITECTURES = ${CMAKE_CUDA_ARCHITECTURES}")
+  find_package(CUDAToolkit REQUIRED)
+  message(STATUS "strata-nemochonk: CUDA ${CMAKE_CUDA_COMPILER_VERSION} architectures = ${CMAKE_CUDA_ARCHITECTURES}")
 endif()
+find_package(Threads REQUIRED)
 
 get_filename_component(_engine_root "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 
@@ -113,7 +96,6 @@ else()
   list(APPEND _nc_core_srcs ${_engine_root}/src/quant/sk_codecs.cpp)
 endif()
 
-list(APPEND _nc_core_srcs ${_engine_root}/src/spec/suffix_drafter.cpp)
 add_library(nemochonk_core STATIC ${_nc_core_srcs})
 target_include_directories(nemochonk_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
@@ -141,17 +123,12 @@ endif()
 
 # Per-TU SIMD flags: baseline ISA on nc_cpu_mxfp4.cpp, nc_sk_dispatch.cpp, sk_codecs_base.cpp; AVX2+FMA+F16C isolated in AVX2 TUs only
 if(_nc_is_x86)
-  target_compile_definitions(nemochonk_core PRIVATE NC_HAVE_AVX2_TU=1 STRATA_SK_X86_TIERS=1)
-  if(MSVC)
-    set_source_files_properties(nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-    set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-  else()
-    set_source_files_properties(nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c")
-    set_source_files_properties(${_engine_root}/src/quant/sk_codecs_base.cpp PROPERTIES
-                                COMPILE_OPTIONS "-O3;-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
-    set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES
-                                COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c;-ffp-contract=off")
-  endif()
+  target_compile_definitions(nemochonk_core PRIVATE NC_HAVE_AVX2_TU=1)
+  set_source_files_properties(nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c")
+  set_source_files_properties(${_engine_root}/src/quant/sk_codecs_base.cpp PROPERTIES
+                              COMPILE_OPTIONS "-O3;-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
+  set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES
+                              COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c;-ffp-contract=off")
 endif()
 
 option(NEMOCHONK_PTXAS_VERBOSE "Pass --ptxas-options=-v to nvcc to inspect register usage and spills" OFF)
@@ -162,43 +139,22 @@ endif()
 target_compile_options(nemochonk_core PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math --expt-relaxed-constexpr ${_nc_cuda_extra_flags}>
   $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<BOOL:${NEMOCHONK_PTXAS_VERBOSE}>>:--ptxas-options=-v>
-  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O3>
+  $<$<COMPILE_LANGUAGE:CXX>:-O3>
   # nvcc --use_fast_math minus its finite-math assumption (softmax masks use -inf): the fused Q8_1 epilogues are bit-exact
   # with the standalone quantizer only when x / 127.0f becomes x * (1 / 127.0f), as it does under nvcc.
   $<$<COMPILE_LANGUAGE:HIP>:-O3 -freciprocal-math -ffp-contract=fast -fno-math-errno -fgpu-flush-denormals-to-zero>
 )
 
-if(_nc_target_cuda_archs)
-  set_target_properties(nemochonk_core PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
-endif()
-if(MSVC)
-  set_target_properties(nemochonk_core PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
-endif()
 
 add_executable(strata-nemochonk nc_main.cpp)
 target_compile_definitions(strata-nemochonk PRIVATE NEMOCHONK_VERSION="${NEMOCHONK_VERSION}")
 target_link_libraries(strata-nemochonk PRIVATE nemochonk_core)
-if(WIN32)
-  target_link_libraries(strata-nemochonk PRIVATE ws2_32)
-endif()
-if(_nc_target_cuda_archs)
-  set_target_properties(strata-nemochonk PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
-endif()
-if(MSVC)
-  set_target_properties(strata-nemochonk PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
-endif()
 if(COMMAND strata_utf8_manifest)
   strata_utf8_manifest(strata-nemochonk)
 endif()
 
 add_executable(nc_unit_test nc_unit_test.cpp)
 target_link_libraries(nc_unit_test PRIVATE nemochonk_core)
-if(_nc_target_cuda_archs)
-  set_target_properties(nc_unit_test PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
-endif()
-if(MSVC)
-  set_target_properties(nc_unit_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
-endif()
 if(_nc_standalone)
   enable_testing()
 endif()
@@ -216,39 +172,29 @@ add_library(ncx_zstd STATIC
   ${_ncx_zd}/decompress/zstd_decompress.c ${_ncx_zd}/decompress/zstd_decompress_block.c)
 target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
 target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
-add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp)
-target_include_directories(ncx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/third_party/stb)
+add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp)
+target_include_directories(ncx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx)
 target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)
 target_compile_options(ncx PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>)
+if(_nc_standalone OR STRATA_BUILD_TESTS)
+  add_test(NAME ncx_codeccheck COMMAND $<TARGET_FILE:ncx> codeccheck)
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    set(_nc_tests "${_engine_root}/tests/nemochonk")
+    add_test(NAME ncx_cli COMMAND "${Python3_EXECUTABLE}" "${_nc_tests}/check_ncx_cli.py" "$<TARGET_FILE:ncx>")
+    if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND CMAKE_GENERATOR MATCHES "Ninja|Makefiles")
+      add_test(NAME nc_cuda_config COMMAND "${Python3_EXECUTABLE}" "${_nc_tests}/check_cuda_config.py"
+        "${CMAKE_COMMAND}" "${CMAKE_CTEST_COMMAND}" "${CMAKE_GENERATOR}" "${CMAKE_CUDA_COMPILER}" "${CMAKE_CUDA_COMPILER_VERSION}")
+    endif()
+  endif()
+endif()
 # `--version` prints the shared engine version (engine/CMakeLists.txt), as build.py and verify_pkg.py check
 target_compile_definitions(ncx PRIVATE NCX_VERSION="${NEMOCHONK_VERSION}")
 # NCX_FLEET_RPATH: the fleet tarball layout (CUDA libs in lib/ next to the binary, DT_RPATH $ORIGIN:$ORIGIN/lib).  Off for release packages:
 # tools/packaging/nemochonk/build.py sets CMAKE_INSTALL_RPATH / CMAKE_BUILD_WITH_INSTALL_RPATH, so the program gets RUNPATH $ORIGIN only.
 option(NCX_FLEET_RPATH "ncx: DT_RPATH $ORIGIN:$ORIGIN/lib for the fleet tarball layout (release packages leave it off)" ON)
-if(UNIX AND NOT APPLE AND NCX_FLEET_RPATH)
+if(UNIX AND NCX_FLEET_RPATH)
   target_link_options(ncx PRIVATE "LINKER:--disable-new-dtags" "LINKER:-rpath,$ORIGIN:$ORIGIN/lib")
-endif()
-if(_nc_target_cuda_archs)
-  set_target_properties(ncx PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
-endif()
-
-# ---- ncx_vision: Pixtral vision encoder of the NemoChonk Vision pack (GPU via cuBLAS, CPU via AVX2 threads) ----
-add_library(ncx_vision STATIC ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp ncx/ncx_kernels.cu ncx/ncx_pack.cpp)
-target_include_directories(ncx_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR} PRIVATE ${_engine_root}/third_party/stb)
-target_link_libraries(ncx_vision PUBLIC CUDA::cudart CUDA::cublas Threads::Threads ncx_zstd)
-target_compile_options(ncx_vision PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>
-  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O3>)
-add_executable(ncx_vision_test ncx/ncx_vision_test.cpp)
-target_link_libraries(ncx_vision_test PRIVATE ncx_vision)
-if(_nc_standalone OR STRATA_BUILD_TESTS)
-  add_test(NAME ncx_image_cap COMMAND ncx_vision_test --cap-test)
-endif()
-if(UNIX AND NOT APPLE)
-  target_link_options(ncx_vision_test PRIVATE "LINKER:--disable-new-dtags" "LINKER:-rpath,$ORIGIN:$ORIGIN/lib")
-endif()
-if(_nc_target_cuda_archs)
-  set_target_properties(ncx_vision PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
-  set_target_properties(ncx_vision_test PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
 endif()
 
 # ---- ncx CPU routed experts (nc-cuda lane): compute VRAM-pool misses in place on the CPU from RAM slabs ----
@@ -264,18 +210,13 @@ target_compile_features(ncx_cpuexp PUBLIC cxx_std_20)
 target_link_libraries(ncx_cpuexp PUBLIC Threads::Threads)
 if(_nc_is_x86)
   target_compile_definitions(ncx_cpuexp PRIVATE NCX_CPUX_HAVE_X86=1)
-  if(MSVC)
-    set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-    set_source_files_properties(ncx/ncx_cpu_expert_avx512.cpp ncx/ncx_cpu_expert_avx512vnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-  else()
-    set_source_files_properties(ncx/ncx_cpu_expert_avx512vnni.cpp PROPERTIES
-                                COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c;-mbmi2")
-    target_compile_options(ncx_cpuexp PRIVATE -O3)
-    set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-    set_source_files_properties(ncx/ncx_cpu_expert_avx512.cpp PROPERTIES
-                                COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-mbmi2")
-  endif()
-elseif(NOT MSVC)
+  set_source_files_properties(ncx/ncx_cpu_expert_avx512vnni.cpp PROPERTIES
+                              COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c;-mbmi2")
+  target_compile_options(ncx_cpuexp PRIVATE -O3)
+  set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  set_source_files_properties(ncx/ncx_cpu_expert_avx512.cpp PROPERTIES
+                              COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-mbmi2")
+else()
   target_compile_options(ncx_cpuexp PRIVATE -O3)
 endif()
 target_link_libraries(ncx PRIVATE ncx_cpuexp)
@@ -284,7 +225,4 @@ add_executable(ncx_cpu_expert_test ncx/ncx_cpu_expert_test.cpp ncx/ncx_kernels.c
 target_include_directories(ncx_cpu_expert_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(ncx_cpu_expert_test PRIVATE ncx_cpuexp ncx_zstd CUDA::cudart)
 target_compile_options(ncx_cpu_expert_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
-                       $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O2>)
-if(_nc_target_cuda_archs)
-  set_target_properties(ncx_cpu_expert_test PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
-endif()
+                       $<$<COMPILE_LANGUAGE:CXX>:-O2>)

@@ -8,7 +8,7 @@
 //      `JsonSchemaSpec` (`object` with ordered/required properties, types
 //      `String`, `Number`, `Integer`, `Boolean`, `Null`, `Array`, `Enum`,
 //      nested `Object`) into a `<= 128 B` trivially-copyable pushdown state
-//      machine (`JsonGrammarState`) for O(1) speculative tree rollback.
+//      machine (`JsonGrammarState`) for O(1) state copy and rollback.
 //   2. Pre-indexes any `TekkenTokenizer` vocabulary (`up to 262,144+` tokens)
 //      by first byte & character class so computing packed `uint64_t`
 //      allowed-token bitmasks (`ceil(vocab_size / 64)` words) takes microseconds.
@@ -99,7 +99,7 @@ struct JsonGrammarState {
     bool is_failed() const noexcept { return phase == 15u; }
     uint8_t current_phase() const noexcept { return phase; }
 };
-static_assert(sizeof(JsonGrammarState) <= 128u, "JsonGrammarState must be <= 128 bytes for O(1) tree rollback");
+static_assert(sizeof(JsonGrammarState) <= 128u, "JsonGrammarState must be <= 128 bytes for O(1) state copy");
 static_assert(std::is_trivially_copyable_v<JsonGrammarState>, "JsonGrammarState must be trivially copyable");
 
 // -----------------------------------------------------------------------------

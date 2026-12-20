@@ -553,7 +553,7 @@ bool NemoChonkBatchEngine::init(
     warmup_slot_.gdp.init(cfg);
     warmup_slot_.dsa.init(cfg, opts_.kv_format, opts_.vram_kv_page_budget);
 
-    batch_ws_.ensure(kMaxBatchVerifyRows, cfg);
+    batch_ws_.ensure(kMaxBatchRows, cfg);
 
     initialized_ = true;
     if (opts_.enable_graphs) {
@@ -584,10 +584,7 @@ bool NemoChonkBatchEngine::capture_and_warmup_graphs(std::string* err) {
         const uint32_t B = kGraphBucketWidths[b_idx];
         auto& entry = bucket_graphs_[b_idx];
         entry.width = B;
-        entry.cond_active = std::make_unique<gpu::CondHandle>(1u);
-
         compute_stream_.begin_capture();
-        compute_stream_.begin_conditional_if(entry.cond_active.get());
 
         // 1. Embedding lookup + zero pad rows `[0 .. B-1]`
         compute_stream_.enqueue([this, B, &cfg, e8p]() {
@@ -657,7 +654,6 @@ bool NemoChonkBatchEngine::capture_and_warmup_graphs(std::string* err) {
                         B,
                         /*single_slot_contiguous=*/false,
                         batch_ws_.active_mask.data(),
-                        nullptr,
                         opts_.enable_lazy_gdp_commit ? &batch_ws_.gdp_lazy_tokens[g_slot] : nullptr,
                         e8p,
                         cops
@@ -675,10 +671,7 @@ bool NemoChonkBatchEngine::capture_and_warmup_graphs(std::string* err) {
                         batch_ws_.u_mix.data(),
                         batch_ws_.dsa_ws,
                         B,
-                        /*single_slot_contiguous=*/false,
                         batch_ws_.active_mask.data(),
-                        nullptr,
-                        nullptr,
                         e8p,
                         cops
                     );
@@ -862,7 +855,6 @@ bool NemoChonkBatchEngine::capture_and_warmup_graphs(std::string* err) {
             }
         });
 
-        compute_stream_.end_conditional_if();
         const gpu::CapturedGraph cg = compute_stream_.end_capture();
         if (!cg.valid()) {
             if (err) *err = "Failed to capture bucket graph";
@@ -878,7 +870,6 @@ bool NemoChonkBatchEngine::capture_and_warmup_graphs(std::string* err) {
         for (uint32_t wp = 0u; wp < 2u; ++wp) {
             std::vector<WindowTokenTask> warm_tasks = {WindowTokenTask{0u, 0, true}};
             populate_bucket_descriptors(B, warm_tasks, &warmup_slot_);
-            entry.cond_active->set(1u);
             compute_stream_.launch(entry.exec);
             compute_stream_.synchronize();
 
@@ -1046,7 +1037,7 @@ bool NemoChonkBatchEngine::execute_window_eager(
     BatchSlotState*                     target_slot_override
 ) {
     const uint32_t M = static_cast<uint32_t>(tasks.size());
-    if (M == 0u || M > kMaxBatchVerifyRows) return false;
+    if (M == 0u || M > kMaxBatchRows) return false;
     const ModelConfig& cfg = weights_->config;
     const uint8_t* e8p = weights_->e8p_tables.empty() ? nullptr : weights_->e8p_tables.data();
     const CodecOps* cops = &opts_.codec_ops;
@@ -1089,7 +1080,7 @@ bool NemoChonkBatchEngine::execute_window_eager(
                     cfg, weights_->gdp_layers[g_slot],
                     batch_ws_.gdp_ptrs[g_slot].data(), batch_ws_.row_slots.data(), g_slot,
                     batch_ws_.x_mix.data(), batch_ws_.u_mix.data(), batch_ws_.gdp_ws,
-                    M, /*single_slot_contiguous=*/false, batch_ws_.active_mask.data(), nullptr,
+                    M, /*single_slot_contiguous=*/false, batch_ws_.active_mask.data(),
                     opts_.enable_lazy_gdp_commit ? &batch_ws_.gdp_lazy_tokens[g_slot] : nullptr, e8p, cops
                 );
             } else {
@@ -1098,8 +1089,7 @@ bool NemoChonkBatchEngine::execute_window_eager(
                     compute_stream_, cfg, weights_->dsa_layers[d_slot],
                     batch_ws_.dsa_ptrs[d_slot].data(), batch_ws_.row_slots.data(), d_slot,
                     batch_ws_.x_mix.data(), batch_ws_.u_mix.data(), batch_ws_.dsa_ws,
-                    M, /*single_slot_contiguous=*/false, batch_ws_.active_mask.data(),
-                    nullptr, nullptr, e8p, cops
+                    M, batch_ws_.active_mask.data(), e8p, cops
                 );
             }
             wide_write(
@@ -1263,7 +1253,7 @@ bool NemoChonkBatchEngine::execute_long_prefill_chunk(
                     opts_.enable_lazy_gdp_commit ? &aux_stream_ : nullptr,
                     cfg, weights_->gdp_layers[g_slot], &st_ptr, nullptr, g_slot,
                     x_mix.data(), u_mix.data(), local_gdp_ws, chunk_len,
-                    /*single_slot_contiguous=*/true, nullptr, nullptr,
+                    /*single_slot_contiguous=*/true, nullptr,
                     opts_.enable_lazy_gdp_commit ? &ltok : nullptr, e8p, cops
                 );
                 if (opts_.enable_lazy_gdp_commit && ltok.pending) {
@@ -1276,7 +1266,7 @@ bool NemoChonkBatchEngine::execute_long_prefill_chunk(
                     compute_stream_, cfg, weights_->dsa_layers[d_slot],
                     cache_ptrs.data(), nullptr, d_slot,
                     x_mix.data(), u_mix.data(), local_dsa_ws, chunk_len,
-                    /*single_slot_contiguous=*/true, nullptr, nullptr, nullptr, e8p, cops
+                    nullptr, e8p, cops
                 );
             }
             wide_write(
@@ -1379,7 +1369,7 @@ bool NemoChonkBatchEngine::forward_batch_window(
     }
     const uint32_t M = static_cast<uint32_t>(tasks.size());
     if (M == 0u) return true;
-    if (M > kMaxBatchVerifyRows) {
+    if (M > kMaxBatchRows) {
         if (err) *err = "Batch window exceeds 64 rows";
         return false;
     }
@@ -1407,7 +1397,6 @@ bool NemoChonkBatchEngine::forward_batch_window(
             return false;
         }
         populate_bucket_descriptors(bucket_w, tasks);
-        chosen->cond_active->set(1u);
         compute_stream_.launch(chosen->exec);
         compute_stream_.synchronize();
     } else {
@@ -1454,7 +1443,7 @@ bool NemoChonkBatchEngine::forward_tokens(
     if (num_tokens == 0u) return true;
 
     auto& sl = slots_[slot_id];
-    if (!force_eager && opts_.enable_graphs && num_tokens <= kMaxBatchVerifyRows) {
+    if (!force_eager && opts_.enable_graphs && num_tokens <= kMaxBatchRows) {
         std::vector<WindowTokenTask> tasks;
         tasks.reserve(num_tokens);
         for (uint32_t i = 0u; i < num_tokens; ++i) {
@@ -1470,7 +1459,7 @@ bool NemoChonkBatchEngine::forward_tokens(
         return true;
     }
 
-    if (num_tokens <= kMaxBatchVerifyRows) {
+    if (num_tokens <= kMaxBatchRows) {
         std::vector<WindowTokenTask> tasks;
         tasks.reserve(num_tokens);
         for (uint32_t i = 0u; i < num_tokens; ++i) {
@@ -1554,14 +1543,14 @@ bool NemoChonkBatchEngine::step_continuous_batch(
             if (!sl.active || sl.finished) continue;
 
             if (sl.ready_for_decode && sl.prompt_cursor >= sl.prompt_tokens.size()) {
-                if (tasks.size() + 1u <= kMaxBatchVerifyRows) {
+                if (tasks.size() + 1u <= kMaxBatchRows) {
                     const uint32_t row = static_cast<uint32_t>(tasks.size());
                     tasks.push_back(WindowTokenTask{s, sl.next_decode_token, true});
                     spans.push_back(SlotSpan{s, row, 1u, false});
                 }
             } else if (sl.prompt_cursor < sl.prompt_tokens.size()) {
                 const uint32_t rem = static_cast<uint32_t>(sl.prompt_tokens.size()) - sl.prompt_cursor;
-                if (rem <= opts_.short_read_limit && (tasks.size() + rem <= kMaxBatchVerifyRows)) {
+                if (rem <= opts_.short_read_limit && (tasks.size() + rem <= kMaxBatchRows)) {
                     for (uint32_t k = 0u; k < rem; ++k) {
                         const bool is_last = (k + 1u == rem);
                         tasks.push_back(WindowTokenTask{s, sl.prompt_tokens[sl.prompt_cursor + k], is_last});
@@ -1683,12 +1672,6 @@ uint64_t NemoChonkBatchEngine::graph_launch_count() const noexcept {
 uint64_t NemoChonkBatchEngine::executed_graph_nodes() const noexcept {
     uint64_t tot = 0u;
     for (const auto& b : bucket_graphs_) tot += b.exec.stats().executed_nodes;
-    return tot;
-}
-
-uint64_t NemoChonkBatchEngine::skipped_conditional_nodes() const noexcept {
-    uint64_t tot = 0u;
-    for (const auto& b : bucket_graphs_) tot += b.exec.stats().skipped_conditional_nodes;
     return tot;
 }
 

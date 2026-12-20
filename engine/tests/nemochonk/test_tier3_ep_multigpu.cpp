@@ -13,7 +13,7 @@
 //      - `EP-1 == EP-2 == EP-4` (`max_abs_diff < 1e-5f` in FP32 transport and
 //        `< 2e-3f` in compressed `1.5 KiB/row` BF16 latent transport)
 //      - Across all `28` `ShortcutMoE` sublayers end-to-end
-//      - Across `M = 1` (`C1`), `M = 8` (`DMTP-5` / `C8`), `M = 32`, and `M = 64`
+//      - Across `M = 1` (`C1`), `M = 8` (`C8`), `M = 32`, and `M = 64`
 //      - Across all 6 codecs (`MXFP4`, `S2_E8P`, `S3_K`, `S4_K`, `S6_K`, `S8_K`)
 //      - Verifying `bytes_transferred_latent <= 0.26 * (M * 3072 * 4 * world_size)`
 //      - Verifying linear `SharedExpert` `2x`/`4x` sharding, compact routing

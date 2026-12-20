@@ -15,10 +15,8 @@
 #include <unordered_map>
 #include <vector>
 
-#ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
-#endif
 
 namespace strata::nemochonk {
 
@@ -157,10 +155,6 @@ inline bool nc_qtype_is_kquant(NcQuantType qt) noexcept {
            qt == NcQuantType::Q8_0 || qt == NcQuantType::Q2_K ||
            qt == NcQuantType::Q3_K || qt == NcQuantType::Q4_K ||
            qt == NcQuantType::Q5_K || qt == NcQuantType::Q6_K;
-}
-
-inline bool nc_qtype_is_sk(NcQuantType qt) noexcept {
-    return qt == NcQuantType::S4_K || qt == NcQuantType::S3_K || qt == NcQuantType::S2_K;
 }
 
 // ---- Scalar IEEE FP16 / BF16 / UE8M0 / K-quant reference dequant helpers (CPU embedding lookup + small weights + tests) ----
@@ -508,11 +502,9 @@ public:
     NcGgufDir& operator=(const NcGgufDir&) = delete;
 
     void close() {
-#ifndef _WIN32
         for (int fd : fds_) {
             if (fd >= 0) ::close(fd);
         }
-#endif
         fds_.clear();
         shard_paths_.clear();
         shard_sizes_.clear();
@@ -613,7 +605,6 @@ public:
                 close();
                 return false;
             }
-#ifndef _WIN32
             int fd = ::open(shard_paths_[si].c_str(), O_RDONLY);
             if (fd < 0) {
                 err = "failed to open GGUF shard for pread: " + shard_paths_[si];
@@ -621,7 +612,6 @@ public:
                 return false;
             }
             fds_[si] = fd;
-#endif
         }
         return true;
     }
@@ -724,7 +714,6 @@ private:
             err = "GGUF read out of file bounds on shard " + shard_paths_[(size_t)shard_idx];
             return false;
         }
-#ifndef _WIN32
         int fd = fds_[(size_t)shard_idx];
         uint8_t* p = static_cast<uint8_t*>(dst);
         size_t done = 0;
@@ -737,14 +726,6 @@ private:
             done += (size_t)r;
         }
         return true;
-#else
-        std::ifstream ifs(shard_paths_[(size_t)shard_idx], std::ios::binary);
-        if (!ifs) { err = "open failed: " + shard_paths_[(size_t)shard_idx]; return false; }
-        ifs.seekg((std::streamoff)offset);
-        ifs.read(static_cast<char*>(dst), (std::streamsize)nbytes);
-        if (!ifs) { err = "read failed: " + shard_paths_[(size_t)shard_idx]; return false; }
-        return true;
-#endif
     }
 
     template <typename T>

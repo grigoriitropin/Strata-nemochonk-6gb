@@ -2,12 +2,12 @@
 // ncsy_serve.hpp - the Strata engine line protocol (stdin/stdout) on the ncsy runtime, with conversation prefix reuse.
 //
 //   out:  INFO ...            once, then  READY <max_ctx> stop
-//   in :  GEN <max_new> [temperature=F] [top_p=F] [min_p=F] [top_k=N] [seed=N] [prefill=1] [predict=ids] <comma separated token ids>
+//   in :  GEN <max_new> [temperature=F] [top_p=F] [min_p=F] [top_k=N] [seed=N] [prefill=1] <comma separated token ids>
 //         STOP | QUIT | EXIT
 //   out:  RESUME <n>          prompt tokens served from the cache (only when n > 0)
 //         PP <done> <total> <ms> <tok/s>
 //         T <id>              one per generated token
-//         DONE <gen> <prompt_tokens> <pp_ms> <tg_ms> <finish> <mtp_acc> <mtp_drafted> <reused> <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>
+//         DONE <gen> <prompt_tokens> <pp_ms> <tg_ms> <finish> <reused> <expert_hits> <expert_lookups>
 //         ERR <code>
 //
 // Same lines as the ncx (CUDA) serve loop. The attention KV (keys, values, indexer keys) is positional and append-only, so a prefix of

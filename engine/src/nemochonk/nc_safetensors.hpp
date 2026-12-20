@@ -14,10 +14,8 @@
 #include <unordered_map>
 #include <vector>
 
-#if !defined(_WIN32)
 #include <fcntl.h>
 #include <unistd.h>
-#endif
 
 namespace strata::nemochonk {
 
@@ -43,11 +41,9 @@ struct SafetensorsDir {
     SafetensorsDir& operator=(const SafetensorsDir&) = delete;
 
     void close() {
-#if !defined(_WIN32)
         for (int fd : shard_fds) {
             if (fd >= 0) ::close(fd);
         }
-#endif
         shard_fds.clear();
         shard_paths.clear();
         shard_sizes.clear();
@@ -112,7 +108,6 @@ struct SafetensorsDir {
                 close();
                 return false;
             }
-#if !defined(_WIN32)
             int fd = ::open(shard_paths[s].c_str(), O_RDONLY);
             if (fd < 0) {
                 err = "cannot open shard: " + shard_paths[s];
@@ -120,7 +115,6 @@ struct SafetensorsDir {
                 return false;
             }
             shard_fds[s] = fd;
-#endif
             const uint64_t data_avail = fsz - st.data_start;
             for (const auto& kv : st.tensors) {
                 if (kv.second.end < kv.second.begin || kv.second.begin > data_avail || kv.second.end > data_avail) {
@@ -168,7 +162,6 @@ struct SafetensorsDir {
             err = "safetensors read exceeds shard file size";
             return false;
         }
-#if !defined(_WIN32)
         int fd = shard_fds[(size_t)loc.shard_idx];
         uint8_t* p = static_cast<uint8_t*>(dst);
         size_t rem = expected_bytes;
@@ -184,15 +177,6 @@ struct SafetensorsDir {
             rem -= (size_t)r;
         }
         return true;
-#else
-        FILE* f = std::fopen(shard_paths[(size_t)loc.shard_idx].c_str(), "rb");
-        if (!f) { err = "fopen failed"; return false; }
-        if (_fseeki64(f, (long long)loc.abs_offset, SEEK_SET) != 0) { std::fclose(f); err = "seek failed"; return false; }
-        size_t got = std::fread(dst, 1, expected_bytes, f);
-        std::fclose(f);
-        if (got != expected_bytes) { err = "short fread"; return false; }
-        return true;
-#endif
     }
 
     bool read_named_raw(const std::string& name, void* dst, size_t expected_bytes, std::string& err) const {

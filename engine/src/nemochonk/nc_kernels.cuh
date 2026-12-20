@@ -67,16 +67,10 @@ void nc_layernorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
 void nc_clamped_relu2_inplace(__nv_bfloat16* x, int64_t n, float clamp_scale, cudaStream_t stream,
                               uint8_t* out_act_q8 = nullptr, int K_per_tok = 0);
 
-void nc_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b,
-                 __nv_bfloat16* out, int64_t n, cudaStream_t stream);
-
 void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream);
 
 void nc_bf16_to_f32(const __nv_bfloat16* in, float* out, int64_t n, cudaStream_t stream,
                     uint8_t* out_act_q8 = nullptr, int K_per_tok = 0);
-
-void nc_concat_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b,
-                    __nv_bfloat16* out, int T, int H, cudaStream_t stream);
 
 // Deinterleave fused [T, N_total] into contiguous output buffers (used for T>1 prefill; T=1 is zero-copy!)
 void nc_split_6_bf16(const __nv_bfloat16* fused,
@@ -101,11 +95,6 @@ void nc_split_4_bf16(const __nv_bfloat16* fused,
                      __nv_bfloat16* o1, int d1,
                      __nv_bfloat16* o2, int d2,
                      __nv_bfloat16* o3, int d3,
-                     int T, cudaStream_t stream);
-
-void nc_split_2_bf16(const __nv_bfloat16* fused,
-                     __nv_bfloat16* o0, int d0,
-                     __nv_bfloat16* o1, int d1,
                      int T, cudaStream_t stream);
 
 // ---- BF16 Linear Projections (Vectorized GEMV for M<=4, cuBLAS BF16-TC on sm_80+ / FP16-TC on sm_75 for M>4) ----
@@ -177,23 +166,17 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
                           cudaStream_t stream, size_t scratch_elems = 0);
 
 // ---- GDP (Gated Delta Product, num_householder=3, conv_k=4, mamba2 output gate) ----
-void nc_gdp_conv1d_silu(const __nv_bfloat16* in, __nv_bfloat16* out,
-                        __nv_bfloat16* conv_state, const __nv_bfloat16* conv_w,
-                        int T, int C, cudaStream_t stream,
-                        __nv_bfloat16* conv_hist = nullptr);
-
 void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __nv_bfloat16* q_st, const __nv_bfloat16* q_w, int dq,
                             const __nv_bfloat16* k_in, __nv_bfloat16* k_out, __nv_bfloat16* k_st, const __nv_bfloat16* k_w, int dk,
                             const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv,
-                            int T, cudaStream_t stream,
-                            __nv_bfloat16* q_hist = nullptr, __nv_bfloat16* k_hist = nullptr, __nv_bfloat16* v_hist = nullptr);
+                            int T, cudaStream_t stream);
 
 void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                        const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
                        const float* A_log, const float* dt_bias,
                        float* ssm_state, __nv_bfloat16* out,
                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
-                       float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false);
+                       bool neg_exp_a_prebaked = false, bool hh_outer = false);
 
 // sp-mega: conv1d+SiLU + recurrence + gated o-norm of one decode token (T = 1) in one launch (bit-identical to the three launches)
 void nc_gdp_t1_fused(const __nv_bfloat16* q_in, __nv_bfloat16* q_st, const __nv_bfloat16* q_w,
@@ -255,7 +238,7 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
-                         bool use_tc = false, bool scores_only = false);  // nc-fastmtp: scores_only leaves the selection to the caller
+                         bool use_tc = false, bool scores_only = false);  // scores_only leaves the selection to the caller
 
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
@@ -368,15 +351,6 @@ void nc_filter_logits_f32(const float* logits, int V, float temp, float min_p,
 void nc_peer_copy_and_signal(const float* src, float* dst_mapped, int n_floats,
                              int* d_blocks_finished, uint32_t* d_flag_dev, uint32_t val,
                              cudaStream_t stream);
-
-// MTP verify rollback: every descriptor copies `bytes` from `hist + accepted * bytes` to `dst` (one launch per GPU
-// instead of four cudaMemcpyAsync per GDP block). Byte-exact.
-struct NcRollbackDesc {
-    void* dst;
-    const void* hist;
-    unsigned long long bytes;
-};
-void nc_rollback_copy(const NcRollbackDesc* d_desc, int n_desc, int accepted, size_t max_bytes, cudaStream_t stream);
 
 void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cudaStream_t stream,
                      const volatile uint32_t* d_abort_dev = nullptr,
