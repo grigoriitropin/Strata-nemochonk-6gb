@@ -303,6 +303,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) 
         std::printf("DONE %d %d %.2f %.2f %s %d %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, reused, (unsigned long long)(e.tier.hits - h0),
                     (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0 + e.tier.cpu_expert_calls - c0));
         std::fflush(stdout);
+        e.log_kv_offload_stats("serve");
     }
     rd.detach();
     return 0;

@@ -110,6 +110,15 @@ static bool ncx_parse_positive_int(const std::string& s, int& out) {
     return true;
 }
 
+static bool ncx_parse_nonnegative_int(const std::string& s, int& out) {
+    int value = 0;
+    const auto end = s.data() + s.size();
+    const auto result = std::from_chars(s.data(), end, value);
+    if (result.ec != std::errc{} || result.ptr != end || value < 0) return false;
+    out = value;
+    return true;
+}
+
 // available host RAM in bytes (reclaimable page cache counts as available): /proc/meminfo MemAvailable on Linux, GlobalMemoryStatusEx on Windows
 // (the Windows build used to read /proc/meminfo, got 0 and had no pinned RAM tier at all: every expert outside VRAM came from the file)
 static double ncx_host_avail_bytes() {
@@ -165,6 +174,11 @@ constexpr int DD = GDP_HEADS, DB = GDP_HEADS * GDP_HH;
 constexpr int GDP_CORE = DQ + DK + DV + DG;  // 18432: split decay/beta packs
 constexpr int GDP_FUSED = GDP_CORE + DD + DB;  // 18528: legacy packs
 constexpr int ATT_HEADS = 16, ATT_HD = 256, IDX_HEADS = 4, IDX_HD = 128, DSA_TOPK = 2048, IDX_TILE = 32;
+constexpr int kKvCacheTokensDefault = 512;  // per-DSA-layer ring cache of the latest tokens (NCX_KV_CACHE_TOKENS)
+constexpr int kKvWorkRows = 4096;           // unique rows per GPU gather buffer; >= DSA_TOPK so one query always fits
+constexpr int kKvQueryGroup = 32;           // max prefill queries deduplicated into one gather group
+constexpr int kKvStats = 12;                // device/host counters [0..3] rows, [4..6] value check, [7..8] remap check
+static_assert(kKvWorkRows >= DSA_TOPK, "KV gather buffer must hold a full sparse query");
 constexpr float EPS = 1e-5f, DSA_EPS = 1e-6f, CLAMP = 16.0f, MAX_FORGET = 0.1f, ROUTED_SCALE = 3.16f;
 // CUDA loads kernel modules lazily on the first launch after READY: measured ~10 MiB on sm_89 (cuBLAS + ncx kernels).
 // Keep 16 MiB beyond the requested reserve so the configured reserve is still free during inference / KV offload.
@@ -273,6 +287,199 @@ static uint64_t elastic_kv_initial_bytes(int ndsa, int max_ctx, int tmax, uint64
     return (uint64_t)ndsa * per_layer;
 }
 
+// ---- KV offload (NCX_KV_OFFLOAD=1) host/GPU size model, shared by planner and runtime ----
+enum KvGatherMode : int { KV_GATHER_DENSE = 0, KV_GATHER_UNIQ = 1, KV_GATHER_DIRECT = 2 };
+
+// One DSA layer keeps K and V for max_ctx tokens in pinned mapped host RAM (BF16).
+static uint64_t kv_offload_history_bytes_for(int ndsa, int max_ctx) {
+    if (ndsa <= 0 || max_ctx <= 0) return 0;
+    return (uint64_t)ndsa * (uint64_t)max_ctx * (uint64_t)ATT_HD * 2ull * 2ull;  // K + V, BF16
+}
+static uint64_t kv_offload_gpu_cache_bytes_for(int ndsa, int cache_tokens) {
+    if (ndsa <= 0 || cache_tokens <= 0) return 0;
+    return (uint64_t)ndsa * (uint64_t)cache_tokens * (uint64_t)ATT_HD * 2ull * 2ull;
+}
+static uint64_t kv_offload_gpu_slot_kv_bytes() {
+    return 2ull * (uint64_t)kKvWorkRows * (uint64_t)ATT_HD * 2ull;  // K + V rows per slot
+}
+static uint64_t kv_offload_gpu_work_bytes() {
+    const uint64_t slot_meta = (uint64_t)kKvWorkRows * 4ull + (uint64_t)kKvQueryGroup * (uint64_t)DSA_TOPK * 4ull;
+    return 2ull * (kv_offload_gpu_slot_kv_bytes() + slot_meta) + (uint64_t)kKvStats * sizeof(unsigned long long);
+}
+static uint64_t kv_offload_host_topk_stage_bytes(int tmax) {
+    return (tmax > 0 ? (uint64_t)tmax : 1ull) * (uint64_t)DSA_TOPK * 4ull;
+}
+static uint64_t kv_offload_host_meta_stage_bytes() {
+    return 2ull * ((uint64_t)kKvWorkRows * 4ull + (uint64_t)kKvQueryGroup * (uint64_t)DSA_TOPK * 4ull);
+}
+static uint64_t kv_offload_host_pinned_stage_bytes_for(int tmax) {
+    return kv_offload_host_topk_stage_bytes(tmax) + kv_offload_host_meta_stage_bytes();
+}
+static uint64_t kv_offload_host_pinned_bytes_for(int ndsa, int max_ctx, int tmax) {
+    return kv_offload_history_bytes_for(ndsa, max_ctx) + kv_offload_host_pinned_stage_bytes_for(tmax);
+}
+static uint64_t kv_offload_host_pageable_bytes_for(int max_ctx) {
+    return max_ctx > 0 ? (uint64_t)max_ctx * sizeof(int32_t) : 0;  // CPU dedup position map
+}
+static uint64_t kv_offload_host_total_bytes_for(int ndsa, int max_ctx, int tmax) {
+    return kv_offload_host_pinned_bytes_for(ndsa, max_ctx, tmax) + kv_offload_host_pageable_bytes_for(max_ctx);
+}
+
+// Batched BF16 row gather for the offload work buffer: one warp copies one 512-byte row (K and V, 32 uint4 loads/stores).
+// Source priority: current chunk device scratch -> this layer's recent ring cache -> mapped host history.
+template <int MODE>
+__global__ void k_kv_gather_bf16(const bf16* __restrict__ host_k, const bf16* __restrict__ host_v,
+                                 const bf16* __restrict__ cache_k, const bf16* __restrict__ cache_v,
+                                 const bf16* __restrict__ cur_k, const bf16* __restrict__ cur_v,
+                                 bf16* __restrict__ work_k, bf16* __restrict__ work_v,
+                                 const int32_t* __restrict__ positions, int32_t* __restrict__ local_out,
+                                 int n_rows, int p0, int T, int cache_c, int cache_low, int cache_high,
+                                 unsigned long long* __restrict__ stats) {
+    constexpr int ROW_U4 = (ATT_HD * 2) / 16;  // 32 uint4 = 512 bytes
+    const int lane = threadIdx.x & 31;
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int stride = (gridDim.x * blockDim.x) >> 5;
+    for (int row = warp; row < n_rows; row += stride) {
+        int p;
+        if constexpr (MODE == KV_GATHER_DENSE) {
+            p = row;
+        } else {
+            p = positions[row];
+        }
+        if constexpr (MODE == KV_GATHER_DIRECT) {
+            if (lane == 0) local_out[row] = (p >= 0) ? row : -1;
+            if (p < 0) continue;
+        }
+        const uint4* sk = nullptr;
+        const uint4* sv = nullptr;
+        int kind = 2;
+        if (p >= p0 && p < p0 + T) {
+            const size_t o = (size_t)(p - p0) * ROW_U4;
+            sk = reinterpret_cast<const uint4*>(cur_k) + o;
+            sv = reinterpret_cast<const uint4*>(cur_v) + o;
+            kind = 0;
+        } else if (cache_c > 0 && p >= cache_low && p < cache_high) {
+            const int slot = p % cache_c;
+            const size_t o = (size_t)slot * ROW_U4;
+            sk = reinterpret_cast<const uint4*>(cache_k) + o;
+            sv = reinterpret_cast<const uint4*>(cache_v) + o;
+            kind = 1;
+        } else {
+            const size_t o = (size_t)p * ROW_U4;
+            sk = reinterpret_cast<const uint4*>(host_k) + o;
+            sv = reinterpret_cast<const uint4*>(host_v) + o;
+            kind = 2;
+        }
+        uint4* dk = reinterpret_cast<uint4*>(work_k) + (size_t)row * ROW_U4;
+        uint4* dv = reinterpret_cast<uint4*>(work_v) + (size_t)row * ROW_U4;
+        for (int u = lane; u < ROW_U4; u += 32) {
+            dk[u] = sk[u];
+            dv[u] = sv[u];
+        }
+        if (lane == 0 && stats != nullptr) {
+            atomicAdd(stats + 0, 1ull);
+            atomicAdd(stats + 1 + kind, 1ull);
+        }
+    }
+}
+
+// Debug verification of gathered work rows against canonical storage: current chunk device scratch for p in
+// [p0, p0+T), otherwise the pinned host history. Detects ring-index / source-selection / copy corruption.
+template <int MODE>
+__global__ void k_kv_verify_bf16(const bf16* __restrict__ host_k, const bf16* __restrict__ host_v,
+                                 const bf16* __restrict__ cur_k, const bf16* __restrict__ cur_v,
+                                 const bf16* __restrict__ work_k, const bf16* __restrict__ work_v,
+                                 const int32_t* __restrict__ positions, int n_rows, int p0, int T,
+                                 unsigned long long* __restrict__ stats) {
+    constexpr int ROW_U4 = (ATT_HD * 2) / 16;
+    const int lane = threadIdx.x & 31;
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int stride = (gridDim.x * blockDim.x) >> 5;
+    for (int row = warp; row < n_rows; row += stride) {
+        int p;
+        if constexpr (MODE == KV_GATHER_DENSE) p = row;
+        else p = positions[row];
+        if constexpr (MODE == KV_GATHER_DIRECT) {
+            if (p < 0) continue;
+        }
+        const size_t o = (size_t)row * ROW_U4;
+        const bf16* ek;
+        const bf16* ev;
+        if (p >= p0 && p < p0 + T) {
+            const size_t so = (size_t)(p - p0) * ROW_U4;
+            ek = cur_k + so * 8;  // 8 bf16 per uint4
+            ev = cur_v + so * 8;
+        } else {
+            const size_t so = (size_t)p * ROW_U4;
+            ek = host_k + so * 8;
+            ev = host_v + so * 8;
+        }
+        bool bad = false;
+        const uint4* wk = reinterpret_cast<const uint4*>(work_k) + o;
+        const uint4* wv = reinterpret_cast<const uint4*>(work_v) + o;
+        const uint4* ck = reinterpret_cast<const uint4*>(ek);
+        const uint4* cv = reinterpret_cast<const uint4*>(ev);
+        for (int u = lane; u < ROW_U4; u += 32) {
+            const uint4 a = wk[u], b = ck[u];
+            const uint4 c = wv[u], d = cv[u];
+            if (a.x != b.x || a.y != b.y || a.z != b.z || a.w != b.w || c.x != d.x || c.y != d.y || c.z != d.z || c.w != d.w)
+                bad = true;
+        }
+        const unsigned mask = __ballot_sync(0xffffffffu, bad);
+        if (lane == 0 && stats != nullptr) {
+            atomicAdd(stats + 4, 1ull);
+            if (mask) atomicAdd(stats + 5, 1ull);
+            if (mask) atomicAdd(stats + 6, (unsigned long long)__popc(mask));
+        }
+    }
+}
+
+// Verify each attention entry's local index against the original top-k row: UNIQ must satisfy
+// uniq[local_idx] == orig (or both -1); DIRECT must be the identity remap (row or -1).
+__global__ void k_kv_verify_remap(const int32_t* __restrict__ orig, const int32_t* __restrict__ local,
+                                 const int32_t* __restrict__ uniq, int n_entries, int uniq_count, int direct,
+                                 unsigned long long* __restrict__ stats) {
+    const int stride = (int)(gridDim.x * blockDim.x);
+    for (int i = (int)(blockIdx.x * blockDim.x + threadIdx.x); i < n_entries; i += stride) {
+        const int32_t o = orig[i];
+        const int32_t l = local[i];
+        bool bad;
+        if (direct) {
+            bad = (o < 0) ? (l != -1) : (l != i);
+        } else if (o < 0) {
+            bad = (l != -1);
+        } else {
+            bad = (l < 0 || l >= uniq_count || uniq[l] != o);
+        }
+        if (stats != nullptr) {
+            atomicAdd(stats + 7, 1ull);
+            if (bad) atomicAdd(stats + 8, 1ull);
+        }
+    }
+}
+
+// Ring append after the last gather of a layer: writes only the last min(T, C) rows of the current chunk.
+__global__ void k_kv_ring_append_bf16(const bf16* __restrict__ k, const bf16* __restrict__ v,
+                                      bf16* __restrict__ cache_k, bf16* __restrict__ cache_v,
+                                      int pos_start, int n_rows, int cache_c) {
+    constexpr int ROW_U4 = (ATT_HD * 2) / 16;
+    const int64_t total = (int64_t)n_rows * ROW_U4;
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int r = (int)(i / ROW_U4);
+    const int u = (int)(i % ROW_U4);
+    const int slot = (pos_start + r) % cache_c;
+    const size_t src = (size_t)r * ROW_U4 + (size_t)u;
+    const size_t dst = (size_t)slot * ROW_U4 + (size_t)u;
+    reinterpret_cast<uint4*>(cache_k)[dst] = reinterpret_cast<const uint4*>(k)[src];
+    reinterpret_cast<uint4*>(cache_v)[dst] = reinterpret_cast<const uint4*>(v)[src];
+}
+
+struct KvOffloadConfig {
+    bool on = false;
+    int cache_tokens = 0;
+};
+
 // A trunk linear [N,K]: packed S5_K/S6_K superblocks kept as stored, int8 + per-64 float scale (S8_K re-laid out on
 // the GPU), or plain BF16.
 struct QLin {
@@ -301,7 +508,10 @@ struct Dsa {
     QLin wq, wo;
     bf16 *wk = nullptr, *wv = nullptr, *idx_wk = nullptr, *idx_wq_b = nullptr, *idx_wp = nullptr;
     bf16 *qn_w = nullptr, *qn_b = nullptr, *kn_w = nullptr, *kn_b = nullptr;
-    bf16 *kc = nullptr, *vc = nullptr, *ikc = nullptr;
+    bf16 *kc = nullptr, *vc = nullptr, *ikc = nullptr;  // offload: kc/vc are the recent ring cache, ikc stays full VRAM
+    bf16 *h_k = nullptr, *h_v = nullptr;                // pinned mapped host history [max_ctx, ATT_HD]
+    bf16 *d_hk = nullptr, *d_hv = nullptr;              // device pointers to the mapped history for the gather kernel
+    size_t cache_low = 0, cache_high = 0;               // valid contiguous ring window [cache_low, cache_high)
 };
 struct Layer {
     int lid = 0, mixer = 0 /*0 none,1 gdp,2 dsa*/, ffn = 0 /*0 none,1 dense,2 moe*/, moe_slot = -1;
@@ -363,6 +573,36 @@ struct Engine {
     std::vector<size_t> pool_base_off;
     std::vector<uint32_t> pool_base_cap;
     int pool_base_nhot = 0, pool_base_nscratch = 0;
+    // BF16 KV offload (NCX_KV_OFFLOAD=1): full K/V history stays in pinned mapped host RAM; each DSA layer keeps
+    // a bounded ring cache in VRAM plus double-buffered dense gather work buffers for selected sparse positions.
+    KvOffloadConfig kvoff;
+    struct KvSlot {
+        bf16 *k = nullptr, *v = nullptr;
+        int32_t *uniq = nullptr, *local = nullptr;
+        cudaEvent_t ev_meta = nullptr, ev_gather = nullptr, ev_attn = nullptr;
+        bool used = false, meta_used = false;
+    } kv_slot[2];
+    int kv_slot_cursor = 0;
+    int32_t* h_kv_topk = nullptr;          // pinned D2H staging for Tmax top-k rows: Tmax * DSA_TOPK ints
+    int32_t* h_kv_uniq[2] = {};            // pinned H2D metadata staging (double buffered)
+    int32_t* h_kv_local[2] = {};
+    std::vector<int32_t> kv_pos_map;       // pageable [max_ctx], touched entries reset after each subgroup
+    bool kv_verify = false;                // NCX_KV_VERIFY=1: compare every gathered row to canonical storage
+    unsigned long long* d_kv_stats = nullptr;  // [0..3] rows by source, [4..6] value verify, [7..8] remap verify
+    unsigned long long h_kv_stats[kKvStats] = {};
+    cudaStream_t stkv = nullptr;           // separate KV copy/gather stream
+    cudaEvent_t ev_kv_ready = nullptr;     // current layer K/V + top-k ready on st
+    cudaEvent_t ev_kv_time0 = nullptr;     // timing bracket around prefill top-k D2H
+    cudaEvent_t ev_kv_hostsync = nullptr;  // prefill top-k D2H staging done on st (timing event)
+    cudaEvent_t ev_kv_tail = nullptr;      // host append + ring update done on stkv
+    // Host RAM budget snapshot: total RAM budget (explicit --ram-gib or auto avail-keep) captured once before
+    // offload allocations; expert pinning subtracts the KV host footprint from this base exactly once.
+    mutable bool host_budget_base_valid = false;
+    mutable double host_budget_base_gib = 0;
+    // Real offload work counters (used by diagnostics/bench reporting; CPU times are host seconds).
+    double kv_cpu_wait_s = 0, kv_cpu_dedup_s = 0, kv_cpu_meta_s = 0, kv_cpu_slot_wait_s = 0;
+    double kv_idx_copy_ms = 0;
+    uint64_t kv_idx_d2h_bytes = 0, kv_idx_h2d_bytes = 0;
     cudaStream_t st = nullptr;
     cudaStream_t st2 = nullptr;  // second stream of a decode step (ShortcutMoE overlap)
     cudaStream_t st3 = nullptr;  // sp-mega: third stream of a decode window: the latent down projection runs beside the router gate + top-k
@@ -972,8 +1212,15 @@ struct Engine {
         return kv_elastic;
 #endif
     }
-    bool init_runtime(std::string& err);
+    bool resolve_kv_offload(std::string& err);
+    int count_dsa_layers() const;
+    double host_ram_budget_base_gib() const;
     double expert_ram_budget_gib() const;
+    uint64_t kv_offload_host_total_bytes() const;
+    void alloc_kv_offload_buffers();
+    void sync_kv_offload_stats();
+    void log_kv_offload_stats(const char* tag);
+    bool init_runtime(std::string& err);
     uint64_t pin_tier_bytes(const std::vector<int>& order, uint32_t slot_bytes, std::vector<int64_t>* pin_off = nullptr,
                             std::vector<int>* pinned = nullptr, uint64_t* stage_bytes = nullptr, bool* any_unpinned = nullptr) const;
     bool build_mem_estimate(bool kv_is_elastic, bool pp_supported, MemEstimate& e);
@@ -1001,15 +1248,114 @@ struct Engine {
 };
 
 
-double Engine::expert_ram_budget_gib() const {
-    double ram_budget_gib = ram_gib;
-    if (ram_budget_gib < 0) {
-        const double avail_gib = ncx_host_avail_bytes() / kGiB;
-        // owner policy 12-19: "Full performance" keeps 2 GiB of RAM free (the host passes --ram-gib itself for "Leave room for my work", 20% of RAM free)
-        const double keep_gib = std::getenv("NCX_RAM_KEEP_GIB") ? std::atof(std::getenv("NCX_RAM_KEEP_GIB")) : 2.0;
-        ram_budget_gib = std::max(0.0, avail_gib - keep_gib);
+int Engine::count_dsa_layers() const {
+    int n = 0;
+    for (int lid : pack.layer_ids) {
+        if (pack.find("layers." + std::to_string(lid) + ".attention.wq.weight")) ++n;
     }
-    return ram_budget_gib;
+    return n;
+}
+
+double Engine::host_ram_budget_base_gib() const {
+    if (!host_budget_base_valid) {
+        double b = ram_gib;
+        if (b < 0) {
+            const double avail_gib = ncx_host_avail_bytes() / kGiB;
+            // owner policy 12-19: "Full performance" keeps 2 GiB of RAM free (the host passes --ram-gib itself for "Leave room for my work", 20% of RAM free)
+            const double keep_gib = std::getenv("NCX_RAM_KEEP_GIB") ? std::atof(std::getenv("NCX_RAM_KEEP_GIB")) : 2.0;
+            b = std::max(0.0, avail_gib - keep_gib);
+        }
+        host_budget_base_gib = b;
+        host_budget_base_valid = true;
+    }
+    return host_budget_base_gib;
+}
+
+uint64_t Engine::kv_offload_host_total_bytes() const {
+    if (!kvoff.on) return 0;
+    return kv_offload_host_total_bytes_for(count_dsa_layers(), max_ctx, Tmax);
+}
+
+// The offload host footprint is reserved once from the RAM budget captured before the pinned history was allocated.
+// In auto mode MemAvailable already reflects pinned pages after allocation, so we never re-query it or subtract twice.
+double Engine::expert_ram_budget_gib() const {
+    double b = host_ram_budget_base_gib();
+    if (kvoff.on) b = std::max(0.0, b - (double)kv_offload_host_total_bytes() / kGiB);
+    return b;
+}
+
+bool Engine::resolve_kv_offload(std::string& err) {
+    kvoff = KvOffloadConfig{};
+    kv_verify = false;
+    if (!env_flag_enabled("NCX_KV_OFFLOAD")) return true;
+#if defined(STRATA_USE_HIP)
+    err = "NCX_KV_OFFLOAD=1 is not supported in the HIP build";
+    return false;
+#endif
+    if (env_flag_enabled("NCX_ELASTIC_KV")) {
+        err = "NCX_KV_OFFLOAD=1 and NCX_ELASTIC_KV=1 are incompatible (both manage the DSA KV cache)";
+        return false;
+    }
+    int cache_tokens = kKvCacheTokensDefault;
+    if (const char* v = std::getenv("NCX_KV_CACHE_TOKENS")) {
+        const std::string sv(v);
+        if (!ncx_parse_nonnegative_int(sv, cache_tokens)) {
+            err = "NCX_KV_CACHE_TOKENS must be a non-negative integer";
+            return false;
+        }
+    }
+    if (max_ctx > 0 && cache_tokens > max_ctx) cache_tokens = max_ctx;
+    kvoff.on = true;
+    kvoff.cache_tokens = cache_tokens;
+    kv_verify = env_flag_enabled("NCX_KV_VERIFY");
+    return true;
+}
+
+void Engine::alloc_kv_offload_buffers() {
+    if (!kvoff.on) return;
+    for (int sl = 0; sl < 2; ++sl) {
+        kv_slot[sl].k = dalloc<bf16>((size_t)kKvWorkRows * ATT_HD, &bytes_state);
+        kv_slot[sl].v = dalloc<bf16>((size_t)kKvWorkRows * ATT_HD, &bytes_state);
+        kv_slot[sl].uniq = dalloc<int32_t>((size_t)kKvWorkRows, &bytes_state);
+        kv_slot[sl].local = dalloc<int32_t>((size_t)kKvQueryGroup * DSA_TOPK, &bytes_state);
+    }
+    d_kv_stats = dalloc<unsigned long long>(kKvStats, &bytes_state);
+    CK(cudaMemset(d_kv_stats, 0, kKvStats * sizeof(unsigned long long)));
+    CK(cudaMallocHost(&h_kv_topk, (size_t)Tmax * DSA_TOPK * 4ull));
+    for (int sl = 0; sl < 2; ++sl) {
+        CK(cudaMallocHost(&h_kv_uniq[sl], (size_t)kKvWorkRows * 4ull));
+        CK(cudaMallocHost(&h_kv_local[sl], (size_t)kKvQueryGroup * DSA_TOPK * 4ull));
+    }
+    kv_pos_map.assign((size_t)max_ctx, -1);
+}
+
+void Engine::sync_kv_offload_stats() {
+    if (!kvoff.on || d_kv_stats == nullptr) return;
+    CK(cudaStreamSynchronize(st));
+    if (stkv != nullptr) CK(cudaStreamSynchronize(stkv));
+    CK(cudaMemcpy(h_kv_stats, d_kv_stats, kKvStats * sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+}
+
+void Engine::log_kv_offload_stats(const char* tag) {
+    if (!kvoff.on) return;
+    if (!std::getenv("NCX_KV_STATS") && !kv_verify) return;
+    sync_kv_offload_stats();
+    const unsigned long long* s = h_kv_stats;
+    const double rows = (double)s[0];
+    const double gpu_hit = rows > 0.0 ? (double)(s[1] + s[2]) / rows : 0.0;
+    const double ring_share = rows > 0.0 ? (double)s[2] / rows : 0.0;
+    const double host_mib = (double)s[3] * (double)(2 * ATT_HD * 2) / (1024.0 * 1024.0);
+    std::fprintf(stderr,
+                 "[kv] %s: rows=%llu cur=%llu ring=%llu host=%llu | GPU hit %.1f%%, ring %.1f%%, host PCIe %.2f MiB | "
+                 "verify rows=%llu bad_rows=%llu bad_u4=%llu, remap=%llu bad_remap=%llu | CPU dedup %.3fs, meta %.3fs, slot wait %.3fs, "
+                 "idx wait %.3fs, idx copy %.2f ms, idx D2H %.2f MiB, idx H2D %.2f MiB\n",
+                 tag, s[0], s[1], s[2], s[3], 100.0 * gpu_hit, 100.0 * ring_share, host_mib,
+                 s[4], s[5], s[6], s[7], s[8], kv_cpu_dedup_s, kv_cpu_meta_s, kv_cpu_slot_wait_s, kv_cpu_wait_s, kv_idx_copy_ms,
+                 (double)kv_idx_d2h_bytes / (1024.0 * 1024.0), (double)kv_idx_h2d_bytes / (1024.0 * 1024.0));
+    if (kv_verify && (s[5] != 0 || s[6] != 0 || s[8] != 0)) {
+        std::fprintf(stderr, "[kv-verify] FAILED: %llu bad rows, %llu bad uint4 chunks, %llu bad remap entries\n", s[5], s[6], s[8]);
+        std::exit(9);
+    }
 }
 
 uint64_t Engine::pin_tier_bytes(const std::vector<int>& order, uint32_t slot_bytes, std::vector<int64_t>* pin_off,
@@ -1142,7 +1488,14 @@ bool Engine::build_mem_estimate(bool kv_is_elastic, bool pp_supported, MemEstima
                 if (!up_bf16(p + "attention.indexer.k_norm.weight", 1, IDX_HD)) return false;
                 if (!up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD)) return false;
                 if (!up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H)) return false;
-                if (!kv_is_elastic) {
+                if (kvoff.on) {
+                    const uint64_t cache_kv_bytes = kv_offload_gpu_cache_bytes_for(1, kvoff.cache_tokens);
+                    if (cache_kv_bytes > 0) {
+                        add_state(cache_kv_bytes / 2ull);  // recent ring cache K
+                        add_state(cache_kv_bytes / 2ull);  // recent ring cache V
+                    }
+                    add_state((uint64_t)max_ctx * (uint64_t)IDX_HD * 2ull);  // indexer keys stay fully in VRAM
+                } else if (!kv_is_elastic) {
                     add_state((uint64_t)max_ctx * (uint64_t)ATT_HD * 2ull);
                     add_state((uint64_t)max_ctx * (uint64_t)ATT_HD * 2ull);
                     add_state((uint64_t)max_ctx * (uint64_t)IDX_HD * 2ull);
@@ -1225,6 +1578,15 @@ bool Engine::build_mem_estimate(bool kv_is_elastic, bool pp_supported, MemEstima
         add_scratch(n / 128ull * 4ull);
     }
     add_scratch((uint64_t)NEXP * sizeof(ncx::ExpDesc));
+    if (kvoff.on) {
+        for (int sl = 0; sl < 2; ++sl) {
+            add_state((uint64_t)kKvWorkRows * (uint64_t)ATT_HD * 2ull);
+            add_state((uint64_t)kKvWorkRows * (uint64_t)ATT_HD * 2ull);
+            add_state((uint64_t)kKvWorkRows * 4ull);
+            add_state((uint64_t)kKvQueryGroup * (uint64_t)DSA_TOPK * 4ull);
+        }
+        add_state((uint64_t)kKvStats * sizeof(unsigned long long));
+    }
 
     e.total_experts = pack.experts.size();
     e.n4 = pack.sec_len[4];
@@ -1242,6 +1604,18 @@ bool Engine::build_mem_estimate(bool kv_is_elastic, bool pp_supported, MemEstima
     const uint64_t h_cpidx_m = 6ull * TOPK * 4ull;
     e.pinned_base_host = pp_rows * emb_rb + pp_rows * TOPK * 4ull * 2ull + 16ull * NEXP * sizeof(ncx::ExpDesc) +
                          16ull * 128ull * 4ull + h_ycpu_m + h_cpidx_m;
+    if (kvoff.on) {
+        const uint64_t host_total = kv_offload_host_total_bytes_for(ndsa, max_ctx, Tmax);
+        const double base_budget = host_ram_budget_base_gib();
+        if ((double)host_total / kGiB > base_budget + 1e-9) {
+            char eb[256];
+            std::snprintf(eb, sizeof eb, "RAM budget %.3f GiB is smaller than the KV offload host footprint %.3f GiB",
+                          base_budget, (double)host_total / kGiB);
+            e.error = eb;
+            return false;
+        }
+        e.pinned_base_host += kv_offload_host_pinned_bytes_for(ndsa, max_ctx, Tmax);
+    }
     e.pinned_base_pt = pinned_page_table_bytes(e.pinned_base_host);
     uint64_t stage = 0;
     e.pin_bytes = pin_tier_bytes(e.order, e.max_slab, nullptr, nullptr, &stage, nullptr);
@@ -1457,6 +1831,18 @@ bool Engine::init_runtime(std::string& err) {
         CK(cudaEventCreateWithFlags(&ev_cp[i], cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&ev_comp[i], cudaEventDisableTiming));
     }
+    if (kvoff.on) {
+        CK(cudaStreamCreateWithFlags(&stkv, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&ev_kv_ready, cudaEventDisableTiming));
+        CK(cudaEventCreate(&ev_kv_time0));
+        CK(cudaEventCreate(&ev_kv_hostsync));
+        CK(cudaEventCreateWithFlags(&ev_kv_tail, cudaEventDisableTiming));
+        for (int sl = 0; sl < 2; ++sl) {
+            CK(cudaEventCreateWithFlags(&kv_slot[sl].ev_meta, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&kv_slot[sl].ev_gather, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&kv_slot[sl].ev_attn, cudaEventDisableTiming));
+        }
+    }
     runtime_inited = true;
     return true;
 }
@@ -1465,6 +1851,10 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     Tmax = tmax;
     double t0 = now_s();
     std::string err;
+    if (!resolve_kv_offload(err)) {
+        std::fprintf(stderr, "ncx: %s\n", err.c_str());
+        return false;
+    }
     if (!pack.open(path, err)) {
         std::fprintf(stderr, "open %s: %s\n", path.c_str(), err.c_str());
         return false;
@@ -1478,6 +1868,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         std::fprintf(stderr, "init runtime: %s\n", err.c_str());
         return false;
     }
+    (void)host_ram_budget_base_gib();  // snapshot before any pinned KV allocation (no double subtraction later)
     Plan p = plan_actual();
     plan_total_gib = p.total;
     std::fprintf(stderr,
@@ -1561,7 +1952,18 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 d.kn_w = up_bf16(p + "attention.indexer.k_norm.weight", 1, IDX_HD);
                 d.kn_b = up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD);
                 d.idx_wp = up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H);
-                if (kv_elastic) {
+                if (kvoff.on) {
+                    const size_t hist_bytes = (size_t)max_ctx * (size_t)ATT_HD * 2ull;
+                    CK(cudaHostAlloc((void**)&d.h_k, hist_bytes, cudaHostAllocMapped));
+                    CK(cudaHostAlloc((void**)&d.h_v, hist_bytes, cudaHostAllocMapped));
+                    CK(cudaHostGetDevicePointer((void**)&d.d_hk, d.h_k, 0));
+                    CK(cudaHostGetDevicePointer((void**)&d.d_hv, d.h_v, 0));
+                    if (kvoff.cache_tokens > 0) {
+                        d.kc = dalloc<bf16>((size_t)kvoff.cache_tokens * ATT_HD, &bytes_state);
+                        d.vc = dalloc<bf16>((size_t)kvoff.cache_tokens * ATT_HD, &bytes_state);
+                    }
+                    d.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
+                } else if (kv_elastic) {
                     d.kc = (bf16*)kv_arena.add((size_t)ATT_HD * 2);
                     d.vc = (bf16*)kv_arena.add((size_t)ATT_HD * 2);
                     d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
@@ -1652,6 +2054,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     }
 #endif
     d_tab = dalloc<ncx::ExpDesc>(NEXP);
+    if (kvoff.on) alloc_kv_offload_buffers();
     CK(cudaMallocHost(&h_cpidx_pin, (size_t)std::max(Tmax, pp_max) * TOPK * 4));
     CK(cudaMallocHost(&h_ids, (size_t)std::max(Tmax, pp_max) * TOPK * 4));
     CK(cudaMallocHost(&h_tab_ring, (size_t)16 * NEXP * sizeof(ncx::ExpDesc)));
@@ -1695,6 +2098,20 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                  bytes_trunk / 1073741824.0, bytes_experts / 1073741824.0, tier.full ? "full" : "pool", bytes_state / 1073741824.0,
                  (tb - fb) / 1073741824.0, tb / 1073741824.0, plan_total_gib, ((double)(tb - fb) / 1073741824.0 - plan_total_gib) * 1024.0,
                  fb / 1048576.0, now_s() - t0);
+    if (kvoff.on) {
+        const int ndsa = count_dsa_layers();
+        const uint64_t cache_b = kv_offload_gpu_cache_bytes_for(ndsa, kvoff.cache_tokens);
+        const uint64_t work_b = kv_offload_gpu_work_bytes();
+        const uint64_t hist_b = kv_offload_history_bytes_for(ndsa, max_ctx);
+        const uint64_t stage_b = kv_offload_host_pinned_stage_bytes_for(Tmax);
+        const uint64_t map_b = kv_offload_host_pageable_bytes_for(max_ctx);
+        std::fprintf(stderr,
+                     "[ncx] KV offload: %d DSA layers, recent cache %d tok/layer (%.2f MiB), gather work %.2f MiB, KV GPU %.2f MiB; "
+                     "host history %.2f GiB, pinned staging %.2f MiB, pos map %.2f MiB; host RAM budget %.2f GiB, expert pin budget %.2f GiB\n",
+                     ndsa, kvoff.cache_tokens, cache_b / 1048576.0, work_b / 1048576.0, (cache_b + work_b) / 1048576.0,
+                     hist_b / 1073741824.0, stage_b / 1048576.0, map_b / 1048576.0,
+                     host_ram_budget_base_gib(), expert_ram_budget_gib());
+    }
     return true;
 }
 
@@ -2749,6 +3166,20 @@ void Engine::reset() {
         }
     }
     CK(cudaStreamSynchronize(st));
+    if (kvoff.on) {
+        if (stkv != nullptr) CK(cudaStreamSynchronize(stkv));
+        for (auto& l : L) {
+            if (l.mixer == 2) {
+                l.dsa.cache_low = 0;
+                l.dsa.cache_high = 0;
+            }
+        }
+        for (int sl = 0; sl < 2; ++sl) {
+            kv_slot[sl].used = false;
+            kv_slot[sl].meta_used = false;
+        }
+        kv_slot_cursor = 0;
+    }
     kv_trim();
     if (kv_elastic) {  // the context is empty again: give the KV memory back
         const size_t before = kv_arena.mapped_bytes();
@@ -2823,27 +3254,250 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, T, ATT_HD, H, st);
     nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, T, ATT_HD, H, st);
     nc_bf16_linear(cb, d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H, st);
-    nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, NcKvType::BF16);
-    nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
-    nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
     const int32_t* sparse = nullptr;
-    if (p0 + T > DSA_TOPK) {
-        nc_bf16_linear(cb, d_normed, d.idx_wp, d_idx_w, T, IDX_HEADS, H, st);
-        nc_layernorm_bf16(d_normed, d.qn_w, d.qn_b, d_idx_qin, T, H, DSA_EPS, st);
-        nc_bf16_linear(cb, d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H, st);
-        const bool det_topk = (p0 + T <= 8192);  // tie-stable ordered selection (see k_topk_det); longer contexts keep the library selection + a sort
-        for (int t0 = 0; t0 < T; t0 += IDX_TILE) {
-            const int tc = std::min(IDX_TILE, T - t0);
-            nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
-                                d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
-                                nc_device_sm_version(0) >= 80, det_topk);  // sm_80+ tensor-core indexer (the PR engine passes sm_version >= 80)
-            if (det_topk) ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+    if (!kvoff.on) {
+        nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, NcKvType::BF16);
+        nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
+        nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
+        if (p0 + T > DSA_TOPK) {
+            nc_bf16_linear(cb, d_normed, d.idx_wp, d_idx_w, T, IDX_HEADS, H, st);
+            nc_layernorm_bf16(d_normed, d.qn_w, d.qn_b, d_idx_qin, T, H, DSA_EPS, st);
+            nc_bf16_linear(cb, d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H, st);
+            const bool det_topk = (p0 + T <= 8192);  // tie-stable ordered selection (see k_topk_det); longer contexts keep the library selection + a sort
+            for (int t0 = 0; t0 < T; t0 += IDX_TILE) {
+                const int tc = std::min(IDX_TILE, T - t0);
+                nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
+                                    d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
+                                    nc_device_sm_version(0) >= 80, det_topk);  // sm_80+ tensor-core indexer (the PR engine passes sm_version >= 80)
+                if (det_topk) ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+            }
+            if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);  // a fixed key order, so the bits do not depend on thread timing
+            sparse = d_idx_topk;
         }
-        if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);  // a fixed key order, so the bits do not depend on thread timing
-        sparse = d_idx_topk;
+        nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
+                         NcKvType::BF16, nc_device_sm_version(0) >= 80);  // tiled cp.async+mma MQA prefill is sm_80+ only
+    } else {
+        nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
+        nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
+        if (p0 + T > DSA_TOPK) {
+            nc_bf16_linear(cb, d_normed, d.idx_wp, d_idx_w, T, IDX_HEADS, H, st);
+            nc_layernorm_bf16(d_normed, d.qn_w, d.qn_b, d_idx_qin, T, H, DSA_EPS, st);
+            nc_bf16_linear(cb, d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H, st);
+            const bool det_topk = (p0 + T <= 8192);
+            for (int t0 = 0; t0 < T; t0 += IDX_TILE) {
+                const int tc = std::min(IDX_TILE, T - t0);
+                nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
+                                    d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
+                                    nc_device_sm_version(0) >= 80, det_topk);
+                if (det_topk) ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+            }
+            if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);
+            sparse = d_idx_topk;
+        }
+        const bool use_tc = nc_device_sm_version(0) >= 80;
+        CK(cudaEventRecord(ev_kv_ready, st));
+        const int C = kvoff.cache_tokens;
+        const size_t upto = (size_t)p0 + (size_t)T;
+        const bool contiguous = (d.cache_high == (size_t)p0);
+        const int old_low = contiguous ? (int)d.cache_low : 0;
+        const int old_high = contiguous ? (int)d.cache_high : 0;
+
+        auto launch_gather = [&](int mode, int slot, int t0, int tc, int n_rows,
+                                 const int32_t* d_positions, int h_uniq_count, const int32_t* h_uniq,
+                                 const int32_t* h_local, int h_local_count) {
+            KvSlot& sl = kv_slot[slot];
+            if (sl.used) CK(cudaStreamWaitEvent(stkv, sl.ev_attn, 0));
+            CK(cudaStreamWaitEvent(stkv, ev_kv_ready, 0));
+            const int32_t* kpos = nullptr;
+            int32_t* klocal = nullptr;
+            if (mode == KV_GATHER_UNIQ) {
+                if (h_uniq_count > kKvWorkRows || h_local_count > kKvQueryGroup * DSA_TOPK) {
+                    std::fprintf(stderr, "kv offload: metadata bounds exceeded (%d rows, %d idx)\n", h_uniq_count, h_local_count);
+                    std::exit(7);
+                }
+                if (sl.meta_used) {  // only UNIQ writes pinned staging: wait for the previous H2D copy from this slot's host buffer
+                    const double sw0 = now_s();
+                    CK(cudaEventSynchronize(sl.ev_meta));
+                    kv_cpu_slot_wait_s += now_s() - sw0;
+                }
+                const double mc0 = now_s();
+                std::memcpy(h_kv_uniq[slot], h_uniq, (size_t)h_uniq_count * 4ull);
+                std::memcpy(h_kv_local[slot], h_local, (size_t)h_local_count * 4ull);
+                kv_cpu_meta_s += now_s() - mc0;
+                CK(cudaMemcpyAsync(sl.uniq, h_kv_uniq[slot], (size_t)h_uniq_count * 4ull, cudaMemcpyHostToDevice, stkv));
+                CK(cudaMemcpyAsync(sl.local, h_kv_local[slot], (size_t)h_local_count * 4ull, cudaMemcpyHostToDevice, stkv));
+                kv_idx_h2d_bytes += (uint64_t)(h_uniq_count + h_local_count) * 4ull;
+                CK(cudaEventRecord(sl.ev_meta, stkv));
+                sl.meta_used = true;
+                kpos = sl.uniq;
+            } else if (mode == KV_GATHER_DIRECT) {
+                kpos = d_positions;
+                klocal = sl.local;
+            }
+            const int blocks = std::max(1, (n_rows + 7) / 8);
+            if (mode == KV_GATHER_DENSE) {
+                k_kv_gather_bf16<KV_GATHER_DENSE><<<blocks, 256, 0, stkv>>>(
+                    d.d_hk, d.d_hv, d.kc, d.vc, d_dsa_k, d_dsa_v, sl.k, sl.v, nullptr, nullptr,
+                    n_rows, p0, T, C, old_low, old_high, d_kv_stats);
+            } else if (mode == KV_GATHER_UNIQ) {
+                k_kv_gather_bf16<KV_GATHER_UNIQ><<<blocks, 256, 0, stkv>>>(
+                    d.d_hk, d.d_hv, d.kc, d.vc, d_dsa_k, d_dsa_v, sl.k, sl.v, kpos, nullptr,
+                    n_rows, p0, T, C, old_low, old_high, d_kv_stats);
+            } else {
+                k_kv_gather_bf16<KV_GATHER_DIRECT><<<blocks, 256, 0, stkv>>>(
+                    d.d_hk, d.d_hv, d.kc, d.vc, d_dsa_k, d_dsa_v, sl.k, sl.v, kpos, klocal,
+                    n_rows, p0, T, C, old_low, old_high, d_kv_stats);
+            }
+            if (kv_verify) {
+                if (mode == KV_GATHER_DENSE) {
+                    k_kv_verify_bf16<KV_GATHER_DENSE><<<blocks, 256, 0, stkv>>>(
+                        d.d_hk, d.d_hv, d_dsa_k, d_dsa_v, sl.k, sl.v, nullptr, n_rows, p0, T, d_kv_stats);
+                } else if (mode == KV_GATHER_UNIQ) {
+                    k_kv_verify_bf16<KV_GATHER_UNIQ><<<blocks, 256, 0, stkv>>>(
+                        d.d_hk, d.d_hv, d_dsa_k, d_dsa_v, sl.k, sl.v, kpos, n_rows, p0, T, d_kv_stats);
+                    const int entries = tc * DSA_TOPK;
+                    const int rb = std::max(1, (entries + 255) / 256);
+                    k_kv_verify_remap<<<rb, 256, 0, stkv>>>(
+                        sparse + (size_t)t0 * DSA_TOPK, sl.local, sl.uniq, entries, h_uniq_count, 0, d_kv_stats);
+                } else {
+                    k_kv_verify_bf16<KV_GATHER_DIRECT><<<blocks, 256, 0, stkv>>>(
+                        d.d_hk, d.d_hv, d_dsa_k, d_dsa_v, sl.k, sl.v, kpos, n_rows, p0, T, d_kv_stats);
+                    const int rb = std::max(1, (n_rows + 255) / 256);
+                    k_kv_verify_remap<<<rb, 256, 0, stkv>>>(
+                        sparse + (size_t)t0 * DSA_TOPK, sl.local, nullptr, n_rows, 0, 1, d_kv_stats);
+                }
+            }
+            CK(cudaEventRecord(sl.ev_gather, stkv));
+            sl.used = true;
+            CK(cudaStreamWaitEvent(st, sl.ev_gather, 0));
+            if (mode == KV_GATHER_DENSE) {
+                nc_mqa_attention(d_dsa_q, sl.k, sl.v, nullptr, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml,
+                                 p0, T, ATT_HEADS, ATT_HD, st, nullptr, NcKvType::BF16, use_tc, -1);
+            } else {
+                nc_mqa_attention(d_dsa_q + (size_t)t0 * ATT_HEADS * ATT_HD, sl.k, sl.v, sl.local, DSA_TOPK,
+                                 d_dsa_o + (size_t)t0 * ATT_HEADS * ATT_HD, d_split_o, d_split_ml, p0, tc,
+                                 ATT_HEADS, ATT_HD, st, nullptr, NcKvType::BF16, use_tc, T);
+            }
+            CK(cudaEventRecord(sl.ev_attn, st));
+        };
+
+        if (p0 + T <= DSA_TOPK) {
+            const int slot = kv_slot_cursor++ & 1;
+            launch_gather(KV_GATHER_DENSE, slot, 0, T, (int)upto, nullptr, 0, nullptr, nullptr, 0);
+        } else if (T <= 8) {
+            const int per = std::max(1, kKvWorkRows / DSA_TOPK);
+            for (int t0 = 0; t0 < T; t0 += per) {
+                const int tc = std::min(per, T - t0);
+                const int slot = kv_slot_cursor++ & 1;
+                launch_gather(KV_GATHER_DIRECT, slot, t0, tc, tc * DSA_TOPK,
+                              sparse + (size_t)t0 * DSA_TOPK, 0, nullptr, nullptr, 0);
+            }
+        } else {
+            std::vector<int32_t> uniq;
+            std::vector<int32_t> local;
+            uniq.reserve((size_t)kKvWorkRows);
+            local.reserve((size_t)kKvQueryGroup * DSA_TOPK);
+            for (int b0 = 0; b0 < T; b0 += Tmax) {
+                const int nb = std::min(Tmax, T - b0);
+                const size_t bytes = (size_t)nb * (size_t)DSA_TOPK * 4ull;
+                const double tw0 = now_s();
+                CK(cudaEventRecord(ev_kv_time0, st));
+                CK(cudaMemcpyAsync(h_kv_topk, d_idx_topk + (size_t)b0 * DSA_TOPK, bytes, cudaMemcpyDeviceToHost, st));
+                CK(cudaEventRecord(ev_kv_hostsync, st));
+                CK(cudaEventSynchronize(ev_kv_hostsync));
+                float copy_ms = 0.0f;
+                CK(cudaEventElapsedTime(&copy_ms, ev_kv_time0, ev_kv_hostsync));
+                kv_idx_copy_ms += copy_ms;
+                const double tw1 = now_s();
+                kv_cpu_wait_s += tw1 - tw0;
+                kv_idx_d2h_bytes += bytes;
+                int q = 0;
+                while (q < nb) {
+                    const double td0 = now_s();
+                    uniq.clear();
+                    local.clear();
+                    const int q_start = q;
+                    int qcnt = 0;
+                    while (q < nb && qcnt < kKvQueryGroup) {
+                        const int32_t* row = h_kv_topk + (size_t)q * DSA_TOPK;
+                        size_t new_cnt = 0;
+                        for (int i = 0; i < DSA_TOPK; ++i) {
+                            const int32_t p = row[i];
+                            if (p >= 0) {
+                                if (p >= max_ctx) {
+                                    std::fprintf(stderr, "kv offload: sparse index %d out of range [0, %d)\n", p, max_ctx);
+                                    std::exit(7);
+                                }
+                                if (kv_pos_map[(size_t)p] < 0) ++new_cnt;
+                            }
+                        }
+                        if (uniq.size() + new_cnt > (size_t)kKvWorkRows) {
+                            if (qcnt == 0) {
+                                std::fprintf(stderr, "kv offload: single query exceeds the gather work buffer\n");
+                                std::exit(7);
+                            }
+                            break;
+                        }
+                        for (int i = 0; i < DSA_TOPK; ++i) {
+                            const int32_t p = row[i];
+                            if (p < 0) {
+                                local.push_back(-1);
+                                continue;
+                            }
+                            int32_t li = kv_pos_map[(size_t)p];
+                            if (li < 0) {
+                                li = (int32_t)uniq.size();
+                                kv_pos_map[(size_t)p] = li;
+                                uniq.push_back(p);
+                            }
+                            local.push_back(li);
+                        }
+                        ++qcnt;
+                        ++q;
+                    }
+                    kv_cpu_dedup_s += now_s() - td0;
+                    if (qcnt > 0) {
+                        const int t0 = b0 + q_start;
+                        const int slot = kv_slot_cursor++ & 1;
+                        launch_gather(KV_GATHER_UNIQ, slot, t0, qcnt, (int)uniq.size(), nullptr,
+                                      (int)uniq.size(), uniq.data(), local.data(), qcnt * DSA_TOPK);
+                        for (int32_t p : uniq) kv_pos_map[(size_t)p] = -1;
+                    }
+                }
+            }
+        }
+
+        // Tail after all gathers: append every new row to host history, then update the ring with only the last min(T, C) rows.
+        CK(cudaMemcpyAsync(d.h_k + (size_t)p0 * ATT_HD, d_dsa_k, (size_t)T * ATT_HD * 2ull, cudaMemcpyDeviceToHost, stkv));
+        CK(cudaMemcpyAsync(d.h_v + (size_t)p0 * ATT_HD, d_dsa_v, (size_t)T * ATT_HD * 2ull, cudaMemcpyDeviceToHost, stkv));
+        if (C > 0) {
+            const int m = std::min(T, C);
+            const int src0 = T - m;
+            if (m > 0) {
+                const int64_t total_u4 = (int64_t)m * (ATT_HD / 8);
+                const int blocks = (int)((total_u4 + 255) / 256);
+                k_kv_ring_append_bf16<<<blocks, 256, 0, stkv>>>(
+                    d_dsa_k + (size_t)src0 * ATT_HD, d_dsa_v + (size_t)src0 * ATT_HD,
+                    d.kc, d.vc, p0 + src0, m, C);
+            }
+        }
+        CK(cudaEventRecord(ev_kv_tail, stkv));
+        CK(cudaStreamWaitEvent(st, ev_kv_tail, 0));
+        if (C <= 0) {
+            d.cache_low = d.cache_high = 0;
+        } else {
+            size_t new_low;
+            if (contiguous) {
+                const size_t cand = upto > (size_t)C ? upto - (size_t)C : 0;
+                new_low = std::max(d.cache_low, cand);
+            } else {
+                new_low = (T >= C) ? (upto - (size_t)C) : (size_t)p0;
+            }
+            if (new_low > upto) new_low = upto;
+            d.cache_low = new_low;
+            d.cache_high = upto;
+        }
     }
-    nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
-                     NcKvType::BF16, nc_device_sm_version(0) >= 80);  // tiled cp.async+mma MQA prefill is sm_80+ only
     if (skip_wo) return;
     qlin(d.wo, d_dsa_o, T, d_mixer);
 }
@@ -3142,12 +3796,17 @@ void Engine::forward(const int* ids, int T) {
             std::snprintf(fn, sizeof fn, "%s/block_%02d.bin", taps_dir.c_str(), bi);
             FILE* f = std::fopen(fn, "wb");
             if (f) { std::fwrite(h.data(), 4, h.size(), f); std::fclose(f); }
-            if (L[(size_t)i].mixer == 2) {  // KV rows of the DSA layers (debug: elastic vs plain KV)
+            if (L[(size_t)i].mixer == 2) {  // KV rows of the DSA layers (debug: elastic/offload vs plain KV)
                 const Dsa& dd = L[(size_t)i].dsa;
                 const struct { const bf16* p; int w; const char* n; } kvs[] = {{dd.kc, ATT_HD, "k"}, {dd.vc, ATT_HD, "v"}, {dd.ikc, IDX_HD, "ik"}};
                 for (const auto& kv : kvs) {
                     std::vector<uint16_t> hk((size_t)nt * kv.w);
-                    CK(cudaMemcpy(hk.data(), kv.p, hk.size() * 2, cudaMemcpyDeviceToHost));
+                    if (kvoff.on && kv.n[0] != 'i') {  // full K/V history lives in pinned host RAM, not in the VRAM ring
+                        const bf16* src = kv.n[0] == 'k' ? dd.h_k : dd.h_v;
+                        std::memcpy(hk.data(), src, hk.size() * 2);
+                    } else {
+                        CK(cudaMemcpy(hk.data(), kv.p, hk.size() * 2, cudaMemcpyDeviceToHost));
+                    }
                     std::snprintf(fn, sizeof fn, "%s/kv_%02d_%s.bin", taps_dir.c_str(), bi, kv.n);
                     FILE* g = std::fopen(fn, "wb");
                     if (g) { std::fwrite(hk.data(), 2, hk.size(), g); std::fclose(g); }
@@ -3653,20 +4312,23 @@ int main(int argc, char** argv) {
         }
         Engine pe;
         std::string err;
-        if (!pe.pack.open(model, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         pe.max_ctx = ctx;
         pe.Tmax = tmax;
         pe.want_golden = (taps == "golden");
         pe.want_tkbench = (taps == "tkbench");
         pe.ram_gib = ram_gib_arg;
         pe.vram_cap_gib = vram_cap;
+        if (!pe.resolve_kv_offload(err)) { std::fprintf(stderr, "ncx: %s\n", err.c_str()); return 2; }
+        if (!pe.pack.open(model, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         Engine::Plan p;
         if (gpu_actual) {
             if (!pe.init_runtime(err)) { std::fprintf(stderr, "init runtime: %s\n", err.c_str()); return 1; }
+            (void)pe.host_ram_budget_base_gib();
             p = pe.plan_actual();
         } else {
             ncx::arch_apply_env(pe.acfg);
             if (g_vram_reserve_mib >= 0 && vram_cap <= 0) pe.acfg.reserve_gib = g_vram_reserve_mib / 1024.0;
+            (void)pe.host_ram_budget_base_gib();
             const double total_gib = plan_total > 0 ? plan_total : 94.97;
             p = pe.plan(total_gib, vram_cap);
         }
@@ -4016,6 +4678,7 @@ int main(int argc, char** argv) {
         res += "]";
         if (!out.empty()) { std::ofstream o(out); o << res << "\n"; }
         std::printf("%s\n", res.c_str());
+        e.log_kv_offload_stats("longctx");
         e.reset();
         kv_line("after reset", 0);
         return 0;
@@ -4091,6 +4754,13 @@ int main(int argc, char** argv) {
         e.tier.hits = e.tier.misses = e.tier.fetch_bytes = e.tier.ssd_reads = e.tier.scratch_fetch = e.tier.cpu_expert_calls = 0;
         e.pacc.clear();
         e.hp_sync = e.hp_logic = 0;
+        unsigned long long kv_dec0[kKvStats] = {};
+        const double kv_cpu0[5] = {e.kv_cpu_dedup_s, e.kv_cpu_meta_s, e.kv_cpu_slot_wait_s, e.kv_cpu_wait_s, e.kv_idx_copy_ms};
+        const uint64_t kv_idx_d2h0 = e.kv_idx_d2h_bytes, kv_idx_h2d0 = e.kv_idx_h2d_bytes;
+        if (e.kvoff.on) {
+            e.sync_kv_offload_stats();
+            std::memcpy(kv_dec0, e.h_kv_stats, sizeof(kv_dec0));
+        }
         double t0 = now_s();
         for (int g = 0; g < gen; ++g) {
             e.forward(&last, 1);
@@ -4099,6 +4769,24 @@ int main(int argc, char** argv) {
         }
         double dt = now_s() - t0;
         e.pprint(gen);
+        if (e.kvoff.on) {
+            e.sync_kv_offload_stats();
+            unsigned long long d[kKvStats] = {};
+            for (int i = 0; i < kKvStats; ++i) d[i] = e.h_kv_stats[i] - kv_dec0[i];
+            const double krows = (double)d[0];
+            const double khit = krows > 0.0 ? (double)(d[1] + d[2]) / krows : 0.0;
+            const double khost_mib_total = (double)d[3] * 1024.0 / (1024.0 * 1024.0);
+            const double khost_mib_tok = gen > 0 ? khost_mib_total / gen : 0.0;
+            const double kwrite_mib_tok = (double)e.count_dsa_layers() * 2.0 * ATT_HD * 2.0 / (1024.0 * 1024.0);
+            std::fprintf(stderr,
+                         "[bench] KV offload decode: rows=%llu cur=%llu ring=%llu host=%llu (GPU hit %.1f%%, host PCIe %.3f MiB/token, %.3f MiB total; writeback %.4f MiB/token); "
+                         "idx D2H/H2D %.2f/%.2f MiB, CPU dedup=%.3fs, slot wait=%.3fs\n",
+                         d[0], d[1], d[2], d[3], 100.0 * khit, khost_mib_tok, khost_mib_total, kwrite_mib_tok,
+                         (double)(e.kv_idx_d2h_bytes - kv_idx_d2h0) / (1024.0 * 1024.0),
+                         (double)(e.kv_idx_h2d_bytes - kv_idx_h2d0) / (1024.0 * 1024.0),
+                         e.kv_cpu_dedup_s - kv_cpu0[0], e.kv_cpu_slot_wait_s - kv_cpu0[2]);
+        }
+        e.log_kv_offload_stats("bench");
         const BenchStats st = stats_now();
         std::fprintf(stderr,
                      "[bench] decode %d tokens: %.2fs = %.2f tok/s (expert VRAM hits %.3f [%llu], PCIe loads %.3f [%llu], CPU computes %.3f [%llu], fetched %.2f GiB, SSD reads %llu)\n",
@@ -4167,6 +4855,7 @@ int main(int argc, char** argv) {
             for (int t : outv) std::printf(" %d", t);
             std::printf("\n");
             std::fflush(stdout);
+            e.log_kv_offload_stats(id.c_str());
         }
         return 0;
     }
@@ -4198,6 +4887,7 @@ int main(int argc, char** argv) {
         }
         if (gen) std::printf("\ndecode %d tokens: %.3fs (%.2f tok/s)\n", gen, now_s() - tg, gen / (now_s() - tg));
         else std::printf(" %d\n", last);
+        e.log_kv_offload_stats("run");
         return 0;
     }
     if (cmd == "golden") {
@@ -4265,6 +4955,7 @@ int main(int argc, char** argv) {
             }
             std::fclose(fo);
             std::fprintf(stderr, "[golden] %s: %d positions in %.1fs -> %s\n", id.c_str(), n, now_s() - t0, fn.c_str());
+            e.log_kv_offload_stats(id.c_str());
         }
         return 0;
     }

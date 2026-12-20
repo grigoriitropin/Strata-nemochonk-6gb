@@ -3403,12 +3403,14 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       cudaStream_t stream,
                       uint8_t* out_act_q8,
                       NcKvType kv_type,
-                      bool use_tc) {
+                      bool use_tc,
+                      int policy_T) {
     int max_kv = sparse_idx ? topk : (pos_start + T);
+    const int T_pol = policy_T > 0 ? policy_T : T;
     const int K_tot = n_heads * head_dim;
 #if !defined(STRATA_USE_HIP)
     if (use_tc && kv_type == NcKvType::BF16 && head_dim == 256 && (n_heads & 15) == 0 &&
-        T > 8 && out_act_q8 == nullptr) {
+        T_pol > 8 && out_act_q8 == nullptr) {
         if (sparse_idx != nullptr) {
             if (n_heads == 16) {
                 k_mqa_attn_tiled_tc<1, true><<<T, 32, 0, stream>>>(
@@ -3436,8 +3438,8 @@ void nc_mqa_attention(const __nv_bfloat16* q,
 #endif
     if (head_dim == 256 && (n_heads & 15) == 0) {
         int n_splits = 1;
-        if (T <= 8) n_splits = 32;  // one split count for every row of a decode batch, so a row gives the bits it gives alone (T == 1)
-        else if (T <= 16 && max_kv >= 512) n_splits = 4;
+        if (T_pol <= 8) n_splits = 32;  // one split count for every row of a decode batch, so a row gives the bits it gives alone (T == 1)
+        else if (T_pol <= 16 && max_kv >= 512) n_splits = 4;
         dim3 grid(T * (n_heads >> 4), n_splits);
         if (kv_type == NcKvType::BF16) {
             k_mqa_attn_mqa16<NcKvType::BF16><<<grid, 512, 0, stream>>>(
@@ -3462,8 +3464,8 @@ void nc_mqa_attention(const __nv_bfloat16* q,
     }
 
     int n_splits = 1;
-    if (T <= 4 && max_kv >= 128) n_splits = 8;
-    else if (T <= 16 && max_kv >= 512) n_splits = 4;
+    if (T_pol <= 4 && max_kv >= 128) n_splits = 8;
+    else if (T_pol <= 16 && max_kv >= 512) n_splits = 4;
 
     dim3 grid(T * n_heads, n_splits);
     if (kv_type == NcKvType::BF16) {

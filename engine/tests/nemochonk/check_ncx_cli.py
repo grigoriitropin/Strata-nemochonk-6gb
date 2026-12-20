@@ -1,15 +1,19 @@
 """Exercise ncx argument and header checks before model loading."""
 from pathlib import Path
+import os
 import struct
 import subprocess
 import sys
 import tempfile
 
 
-def reject(args, code, reason):
-    result = subprocess.run([sys.argv[1], *args], capture_output=True, text=True)
+def reject(args, code, reason, env=None):
+    run_env = os.environ.copy()
+    if env:
+        run_env.update(env)
+    result = subprocess.run([sys.argv[1], *args], capture_output=True, text=True, env=run_env)
     if result.returncode != code or reason not in result.stderr:
-        raise AssertionError(f"{args}: exit {result.returncode}, stderr={result.stderr!r}")
+        raise AssertionError(f"{args} env={env}: exit {result.returncode}, stderr={result.stderr!r}")
 
 
 for flag in ("--ctx", "--tmax"):
@@ -25,6 +29,15 @@ for value in ("0", "1", "2", "nan"):
     reject(["plan", "--peer-share0", value], 2, "--peer-share0 must be strictly between 0 and 1")
 
 reject(["plan", "--gpu-actual", "--gpu-total-gib", "5"], 2, "--gpu-actual and --gpu-total-gib are mutually exclusive")
+
+# KV offload configuration is validated before the model file is opened.
+reject(["plan", "--model", "/nonexistent/pack.strata", "--ctx", "8192"], 2,
+       "NCX_KV_OFFLOAD=1 and NCX_ELASTIC_KV=1 are incompatible",
+       env={"NCX_KV_OFFLOAD": "1", "NCX_ELASTIC_KV": "1"})
+for value in ("-1", "abc", "1x", "", "2147483648"):
+    reject(["plan", "--model", "/nonexistent/pack.strata", "--ctx", "8192"], 2,
+           "NCX_KV_CACHE_TOKENS must be a non-negative integer",
+           env={"NCX_KV_OFFLOAD": "1", "NCX_KV_CACHE_TOKENS": value})
 
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / "unsupported.strata"
