@@ -24,6 +24,8 @@ for flag in ("--vram-gib", "--ram-gib", "--gpu-total-gib"):
 for value in ("0", "1", "2", "nan"):
     reject(["plan", "--peer-share0", value], 2, "--peer-share0 must be strictly between 0 and 1")
 
+reject(["plan", "--gpu-actual", "--gpu-total-gib", "5"], 2, "--gpu-actual and --gpu-total-gib are mutually exclusive")
+
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / "unsupported.strata"
     for profile in (3, 4):

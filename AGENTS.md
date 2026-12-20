@@ -15,7 +15,7 @@ Engine version source: `engine/CMakeLists.txt` (`0.1.85`).
 - `engine/include/strata/` — public headers (`nemochonk/`, `quant/`, `artifact/`, `hip_compat/`, `sycl_compat/`, `kernels/`).
 - `engine/tests/nemochonk/` — CTest scripts (`check_ncx_cli.py`, `check_cuda_config.py`), reference/fixture generator (`nemochonk_pyref.py`), C++ tests (`test_*.cpp`).
 - `engine/third_party/zstd-dec/` — bundled zstd decoder.
-- `tools/` — `nemochonk_pack_audit.py`, `nemochonk_serve_fixes_test.py`.
+- `tools/` — `nemochonk_native_s6_convert.py` (original safetensors → Native-S6 pack), `nemochonk_pack_audit.py`, `nemochonk_serve_fixes_test.py`.
 - `docs/` — [docs/NEMOCHONK.md](docs/NEMOCHONK.md), `docs/nemochonk/NEMOCHONK_ENGINE_ARCHITECTURE.md`, `docs/nemochonk/NEMOCHONK_PORTING_AND_INTEGRATION_GUIDE.md`.
 
 ## Build and check
@@ -42,7 +42,7 @@ Direct checks:
 python3 tools/nemochonk_pack_audit.py --file PACK --verify-sha256
 ```
 
-`ncx` plan flags: `--model`, `--ctx`, `--tmax`, `--gpu-total-gib`, `--vram-reserve-mib`, `--taps golden|tkbench` (accounting for golden logit/LM-head buffers or the tkbench 512 MiB flush buffer).
+`ncx` plan flags: `--model`, `--ctx`, `--tmax`, `--gpu-total-gib`, `--gpu-actual`, `--vram-gib`, `--vram-reserve-mib`, `--taps golden|tkbench` (golden logit rows are capped at `min(Tmax, 8)`; tkbench adds the 512 MiB flush buffer). Runtime load, `--gpu-actual` and offline `plan` share one allocation accountant; runtime initializes CUDA/streams/events/cuBLAS workspace before checking actual free VRAM, models CUDA allocator granularity and pinned page tables, keeps the configured reserve (64 MiB default) plus a 16 MiB lazy-loading headroom, and `setup_experts()` still measures the final pool after the pinned RAM tier is allocated. The 256 MiB pinned-H2D probe runs before POOL sizing and is freed first. With `NCX_ELASTIC_KV=1` the plan includes the KV arena's initial mapping in `state`, backs the POOL with VMM granules, and grows KV by unmapping/trimming pool tail granules (restored on `reset()`).
 
 ## Rules for changes
 

@@ -65,7 +65,7 @@ struct ArchConfig {
     // --- expert pool (VRAM tier) policy ---
     int scratch_div = 8;        // scratch region = nslots / scratch_div ...
     int scratch_min = 16, scratch_max = 128;  // ... clamped to [min, max] slots
-    double reserve_gib = 0.375; // VRAM kept free beyond the plan
+    double reserve_gib = 0.0625; // VRAM kept free beyond the plan (64 MiB; runtime adds 16 MiB for lazy CUDA module loading)
     // --- expert kernels, int8 dp4a path (ncx_sm86_experts.cuh): activation quantised per 128-block, weights decoded to packed int8 ---
     float cpu_off_link_gbs = 18.f;  // CPU-expert auto policy (nc-vast): off when the measured pinned H2D bandwidth is at least this (GB/s); 0 = no probe
     double cpu_off_pool_frac = 0;  // > 0: no CPU experts for the misses when the VRAM pool holds at least this share of all experts (user --cpu-experts / NCX_CPU_EXPERTS win)
@@ -169,12 +169,14 @@ inline ArchConfig arch_table(ArchClass c) {
             // RTX 4090 / 4070 Ti (Vast, nc-vast 12-18): same picture; 4090 tmax 512/1024/2048 prefill 577/575/684 decode 86/81/85, 4070 Ti 228/325/361 and 30.4/29.7/27.4 -> 1024
             k.measured = true;
             k.default_tmax = 2048;  // sp-fleet 07:36 chunk sweep (4060 Ti prefill +25%, decode 0%); >= 24 GiB: 4096 (4090 prefill 1846 -> 2314 / 2557 at decode -0.4 / -1.8%), <= 12 GiB: 1024 (arch_vram_rules)
-            k.expert_i8 = 1;  // sp-moe 12-19: dp4a experts as Ampere / BW-big
+            // Native-S6 RTX 4050 (real 1024-token prompt, NCX_BENCH_DEEP=1): 2/2 keeps the generated tokens identical,
+            // is slightly closer to the float reference by top-64 KL, and costs no measurable speed (pool mode is copy/miss bound).
+            k.expert_i8 = 2;  // 16-bit activation planes (two int8 dp4a chains): chosen over 1 on Ada for accuracy at equal speed
             k.grouped_prefill = true;  // sp-moe 12-19, see BW-big
-            k.grouped_i8 = 1;  // sp-pp 12-19: INT8 mma.sync m16n8k32 grouped experts (ncx_expert_grouped_i8.inc), golden within noise of TF32
+            k.grouped_i8 = 2;  // two-plane INT8 mma.sync grouped experts (ncx_expert_grouped_i8.inc): same accuracy choice as decode
             k.trunk_dp = true;  // sp-fleet 12-19 (sp/moe 2b01da661b, each alone vs base, decode 400 tok): dp4a trunk GEMV +2..5% (3060 +5, 3090 +4, 4090 +4, 5080 +4, 5070 +2, 5060 Ti +3), golden prompt-path top-1/KL identical to base; NCX_TRUNK_DP=0 = off
             k.cpu_off_pool_frac = 0.35;  // 4090 (24 GiB): the pool holds 40% of the Compact experts and the copy path wins (93 vs 63 tok/s with CPU experts); its host-link probe varies 10-23 GB/s with the load of the shared host
-            k.source = "RTX 4090/4070 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links";
+            k.source = "RTX 4090/4070 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links; RTX 4050 Native-S6: 2/2 experts";
             break;
         case ArchClass::AMPERE:
             // RTX 3090 (Vast, EPYC 7B12, PCIe4 x16), Compact + Ultra, 12-18: kbench layer-call 103-144 us -> 53-58 us with the dp4a expert path (16-bit activations,

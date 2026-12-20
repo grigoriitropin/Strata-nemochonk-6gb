@@ -19,7 +19,7 @@ __device__ __forceinline__ uint4 ncx_ldcs_u4(const uint4* p) { return __ldcs(p);
 
 namespace ncx {
 
-enum : int { DC_S3 = 3, DC_S4 = 4, DC_S5 = 5, DC_S6 = 6, DC_E8P = 7, DC_S8 = 8, DC_MX = 9 };
+enum : int { DC_S3 = 3, DC_S4 = 4, DC_S5 = 5, DC_S6 = 6, DC_E8P = 7, DC_S8 = 8, DC_MX = 9, DC_BF16 = 16 };
 // UE8M0 block scale: 2^(e-127); the pack defines e == 255 as 0 (not NaN / inf)
 __device__ __forceinline__ float ue8m0_f(int e) { return e == 255 ? 0.0f : ldexpf(1.0f, e - 127); }
 
@@ -87,6 +87,11 @@ __device__ __forceinline__ float sb_dec(int code, const uint8_t* sb, int t, cons
 // element (row, col) of a [rows, cols] matrix in `code` (base = start of the matrix bytes)
 __device__ __forceinline__ float mat_dec(int code, const uint8_t* base, int rows, int cols, int row, int col,
                                          const uint8_t* e8p) {
+    if (code == DC_BF16) {
+        const size_t el = (size_t)row * (size_t)cols + (size_t)col;
+        const uint16_t h = (uint16_t)base[2 * el] | ((uint16_t)base[2 * el + 1] << 8);
+        return __uint_as_float((uint32_t)h << 16);
+    }
     if (code == DC_MX) {
         const uint8_t* w = base;
         const uint8_t* s = base + (size_t)rows * (cols >> 1);

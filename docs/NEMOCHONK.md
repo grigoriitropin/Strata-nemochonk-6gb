@@ -83,14 +83,18 @@ See `nc_main.cpp` (`print_usage`) for the full option list.
 
 - `S5_K` / `S6_K` trunk tensors stay as packed superblocks (166 / 198 bytes per 256 weights) and use packed GEMV paths;
 - `S8_K` is re-laid out on the GPU into int8 plus per-64 scales;
+- `BF16` tensors decode directly through the `BF16` matrix path (used by the embedding rows and by dense trunk matrices stored as BF16);
 - other trunk codecs fall back to BF16;
 - the embedding table stays in host RAM;
-- routed experts stay packed in VRAM where loaded and are decoded on the fly (`S2_E8P`, `S3_K`, `MXFP4`); pool misses can be computed on the CPU by `ncx_cpu_expert` (the default worker count is one per physical core; `--cpu-experts N` overrides it).
+- GDP packs may keep the fused `attention.w_gdp_in.weight` row block or split it into the core `attention.w_gdp_in.weight` plus BF16 `attention.w_decay.weight` and `attention.w_beta.weight` (both layouts are accepted; the split form avoids storing decay/beta inside the packed matrix);
+- routed experts stay packed in VRAM where loaded and are decoded on the fly (`S2_E8P`, `S3_K`, `MXFP4`); pool misses can be computed on the CPU by `ncx_cpu_expert` (the default worker count is one per physical core; `--cpu-experts N` overrides it); when a decode batch (`T <= 8`) has more missing experts than the hot region can hold at once, they are processed sequentially in groups through the scratch region.
+
+The device planner initializes the CUDA runtime, streams/events, cuBLAS and its workspace first, then measures actual free VRAM for the runtime check. It accounts for the remaining allocation sizes (including the decode-only CPU expert scratch), the device page tables of pinned host memory, the CUDA allocator granularity footprint, and a 16 MiB runtime headroom for lazy CUDA module loading. The default configured reserve is 64 MiB. On POOL cards the pinned-H2D link probe (a transient 256 MiB device buffer) runs before the expert pool is sized and is freed before the pool allocation, so a small reserve cannot starve the probe; a failed probe clears the CUDA error state and leaves CPU experts enabled. The final expert pool size is still measured after the pinned RAM tier is allocated. With `NCX_ELASTIC_KV=1` the planner includes the arena's initial physical mapping in `state_gib`: each DSA layer's K/V/indexer-key regions map at least an 8 MiB step clamped to the full-context reservation (ctx=8192 maps all 80 MiB on the first chunk). The POOL is backed by VMM granules in that mode, so further KV growth unmaps tail pool granules (preserving the 64 MiB reserve and 16 MiB headroom), recomputes the hot/scratch split with the same scratch policy as load, and never shrinks below the 24-slot pool minimum; `reset()` remaps the borrowed granules and restores the slot layout.
 
 ### Commands
 
 ```sh
-ncx plan    --model PACK --ctx N --tmax N [--gpu-total-gib G] [--vram-gib G] [--vram-reserve-mib M] [--taps golden|tkbench]
+ncx plan    --model PACK --ctx N --tmax N [--gpu-total-gib G | --gpu-actual] [--vram-gib G] [--vram-reserve-mib M] [--taps golden|tkbench]
 ncx serve   --model PACK --ctx N --tmax N [--prefix-cache 0|1] [--max-ckpts N]
 ncx s5check --model PACK
 ncx codeccheck
@@ -98,22 +102,32 @@ ncx run     --model PACK --ids 1,2,3 [--gen N]
 ncx golden  --model PACK --prompts prompts.json --out DIR [--max-prompts N] [--teacher-dir DIR]
 ncx tkbench --model PACK --ctx N --tmax N
 ncx dumptaps --model PACK --ids 1,2,3 --taps DIR
+ncx bench   --model PACK --prompts prompts.json --ids 1024 --gen 128 --ctx 8192 --tmax 1024 [--out out.json]
+ncx gen     --model PACK --prompts prompts.json --first-prompt N --max-prompts M --gen G [--ctx N --tmax N]
 ```
 
 Additional commands and options are defined in `ncx_main.cu`.
 
 #### `plan`
 
-`ncx plan` prints one JSON line with the VRAM breakdown:
+`ncx plan` prints one JSON line with the VRAM breakdown. On a GPU with `--gpu-actual`:
 
 ```json
-{"context_gib":0.780,"trunk_gib":2.928,"state_gib":0.105,"scratch_gib":1.016,"experts_gib":0.487,"expert_mode":"pool","pool_slots":156,"planned_start_vram_gib":5.315,"budget_gib":5.69}
+{"mode":"actual","service_gib":0.130,"trunk_gib":3.268,"state_gib":0.105,"scratch_gib":0.957,"allocator_gib":0.204,"pinned_gib":0.087,"experts_gib":0.859,"experts_bytes":921911296,"expert_mode":"pool","pool_slots":275,"planned_used_gib":5.608,"planned_start_vram_gib":5.608,"free_after_gib":0.077,"reserve_gib":0.062,"headroom_gib":0.016,"runtime_headroom_gib":0.016,"budget_gib":5.69}
 ```
 
 - `--ctx` sets the maximum context; `--tmax` sets the maximum rows processed in one prefill chunk/scratch allocation.
-- `expert_mode` is `full` when all routed experts fit in the remaining budget, otherwise `pool`.
-- `--taps golden` accounts for the sliced LM-head buffers (`kLmHeadChunk = 32768`, logits rows `min(Tmax, 128)`) used by `golden`.
+- The default offline mode needs no GPU: it uses `--gpu-total-gib` (default `94.97`) as the budget, reports `service_gib = 0`, and accumulates the real requested allocation sizes. When the CUDA driver reports an allocation granularity it also models the allocator footprint (`allocator_gib`); without a driver it uses the requested-size sum.
+- `--gpu-actual` initializes the CUDA runtime, streams/events, cuBLAS and workspace, and computes the plan from actual free VRAM through `ncx_mem_info`/`cudaMemGetInfo`. It cannot be combined with `--gpu-total-gib`.
+- `expert_mode` is `full` when all routed experts fit in the remaining budget, otherwise `pool`; `experts_bytes`/`pool_slots` are the predicted pool allocation.
+- `service_gib` is the measured runtime service footprint (CUDA context, streams/events, cuBLAS workspace); `state_gib` includes the full KV allocation for plain mode and the initial KV mapping for `NCX_ELASTIC_KV=1`; `allocator_gib` is the device allocator rounding/granularity footprint over the requested bytes; `pinned_gib` is the estimated device page-table cost of pinned host memory; `free_after_gib` is the predicted free VRAM after load (`reserve_gib` + `headroom_gib` are kept free by construction).
+- `--taps golden` accounts for `min(Tmax, 8)` logit rows (logit batches use packed GEMV; there is no sliced LM-head chunk).
 - `--taps tkbench` accounts for the 512 MiB L2-flush buffer allocated before the expert pool for `tkbench`.
+- `runtime_headroom_gib` is kept free beyond the configured reserve so the reserve remains available after lazy CUDA module loading; runtime load and `--gpu-actual` use the same accounting code.
+- `--vram-gib` caps the total device-memory budget; `--vram-reserve-mib` overrides the reserve when no `--vram-gib` cap is given (same policy as runtime load; the arch default is 64 MiB). The final runtime pool size is measured after the pinned RAM tier is actually allocated; the pinned-H2D probe is complete and freed before that pool sizing.
+
+`ncx bench` reports VRAM hits, PCIe expert loads and CPU expert computes separately:
+`expert_hit_rate` is the VRAM hit share over all routed expert accesses (`expert_requests = expert_vram_hits + expert_pcie_loads + expert_cpu_computes`), not only over GPU cache lookups. Use a real prompt file and `NCX_BENCH_DEEP=1` to decode from the end of the last prefill rather than from a short reset prompt.
 
 #### `serve`
 
@@ -130,7 +144,7 @@ Additional commands and options are defined in `ncx_main.cu`.
 
 - `golden` writes teacher-forced top-64 ids/values and logsumexp per position to `OUT/<id>.bin`; `--teacher-dir` adds teacher top-64 values.
 - `s5check` reads the Section 5 golden records of `PACK`, decodes the codec vectors on the GPU, and compares decoded values and dot products with the stored references.
-- `codeccheck` runs a synthetic `S5_K`/`S6_K` decode, packed GEMV (`M = 1..8`, FP32/BF16), and `xprep` + FWHT128 check without a model file.
+- `codeccheck` runs synthetic `S5_K`/`S6_K`/`BF16` decode, packed GEMV (`M = 1..8`, FP32/BF16), `xprep` + FWHT128, and split 4-way BF16 extraction checks without a model file.
 - `tkbench` times single-token trunk kernels with an L2 flush between iterations.
 
 ## `.strata` pack layout
@@ -146,11 +160,12 @@ Packs are page-aligned to 16 KiB and carry six sections:
 | 4 | Expert slabs |
 | 5 | Golden codec vectors (JSON header + binary records) |
 
-Section 5 records in the current `Compact-S5S6` pack cover `S2_E8P`, `S3_K`, `S6_K`, `S8_K`, `MXFP4`, and `S5_K`; `ncx s5check` verifies all records.
+Section 5 records in the `Native-S6` pack cover `S6_K` and `MXFP4`; `ncx s5check` verifies all records. The records are generated from the converter's own vectors, not copied from another pack.
 Source-pack quality metrics are stored under `source_metrics` in the manifest rather than as active quality claims of a repacked pack; the audit tool treats them separately.
 
 ## Tools
 
+- `tools/nemochonk_native_s6_convert.py` — streaming converter from the original NemoChonk safetensors checkpoint to a Native-S6 `.strata` pack: `S6_K` + FWHT128 trunk matrices (FP8 E4M3 roundtrip applied identically where `.qscale_weight` exists), BF16 dense/embedding paths, split BF16 GDP decay/beta, bit-exact planar MXFP4 expert slabs, rank-uniform routing prior from the original router biases, and generated Section 5 vectors. It writes Section 0–5 with alignment and SHA-256 and links the output atomically.
 - `tools/nemochonk_pack_audit.py` — `.strata` pack / release-directory auditor:
   - `--file PACK [--verify-sha256] [--json]`
   - `--release-dir DIR [--strict] [--verify-sha256] [--json]`

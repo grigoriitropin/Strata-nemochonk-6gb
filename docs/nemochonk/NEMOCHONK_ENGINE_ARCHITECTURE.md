@@ -58,16 +58,18 @@ Main files:
 - Trunk handling:
   - `S5_K` / `S6_K`: stored as packed superblocks (166 / 198 bytes per 256 weights), decoded into packed GEMV paths;
   - `S8_K`: re-laid out on device into int8 values plus per-64 float scales and used through the int8/relayout paths;
+  - `BF16`: decoded directly by the `BF16` matrix path (embedding rows and dense trunk matrices stored as BF16);
   - other codecs: BF16 fallback;
   - embedding table stays in host RAM.
+- GDP packs accept either the fused `attention.w_gdp_in.weight` block or the split core matrix plus BF16 `attention.w_decay.weight` and `attention.w_beta.weight`.
 - Routed experts remain packed in VRAM and are decoded by the expert kernels (`S2_E8P`, `S3_K`, `MXFP4`); pool misses use the CPU expert pool.
-- Section 5 records hold reference vectors for codec decode/dot checks; `ncx s5check` verifies them (current packs include an `S5_K` record).
+- Section 5 records hold reference vectors for codec decode/dot checks; `ncx s5check` verifies them (the Native-S6 records cover `S6_K` and `MXFP4`).
 
 ### Memory planning
 
-`ncx plan` computes fixed components (`context_gib`, `trunk_gib`, `state_gib`, `scratch_gib`) and the remaining expert budget after the configured reserve. If all experts fit, `expert_mode` is `full`; otherwise a uniform-slot `pool` is used with `pool_slots` reported.
+`Engine::build_mem_estimate()` is the single allocation accountant shared by runtime load, `ncx plan --gpu-actual` and offline `ncx plan`. It walks the exact load order of trunk, state and scratch allocations (including the decode-only CPU expert buffers for `T <= 8`, `min(Tmax, 8)` logit rows for `golden`, the 512 MiB L2-flush buffer for `tkbench`, conditional PP workspace and expert tables), estimates pinned-host device page tables and predicts the pool shape.
 
-Scratch accounting includes the sliced LM-head buffers for `golden` (`--taps golden`: BF16 dequant chunk of `32768` rows plus `logit_rows = min(Tmax, 128)` float tile) and the 512 MiB L2-flush buffer for `tkbench` (`--taps tkbench`). Both are allocated before the expert pool is formed.
+Runtime load initializes CUDA, streams/events, cuBLAS and its workspace before the plan check; `make_plan()` uses the actual `ncx_mem_info` free/total memory and models the CUDA allocator footprint from the queried allocation granularity. Offline `ncx plan` uses the same accountant with `--gpu-total-gib` and `service_gib = 0` (no GPU required); `--gpu-actual` initializes the runtime and reports the measured service footprint. The predicted pool is within a few MiB of the final pool, while `setup_experts()` still measures the actual free VRAM after the pinned RAM tier is allocated before fixing the final pool bytes. A 16 MiB runtime headroom beyond the configured reserve (default 64 MiB) covers lazy CUDA module loading after `READY`; `reserve_gib`, `headroom_gib` and `free_after_gib` are reported in the plan. In POOL mode the 256 MiB pinned-H2D probe runs before the pool is sized and frees its transient host/device buffers before pool sizing, so the pool never has to fit inside the probe's footprint; a failed probe clears the CUDA error state and leaves CPU experts enabled. Elastic KV (`NCX_ELASTIC_KV=1`) is accounted from the shared `KvArena` growth rule: the initial mapping (8 MiB step per K/V/indexer-key region, clamped to the context reservation) is reserved from the pool budget and included in `state_gib`. With VMM available the POOL itself is a VMM range: when the context grows, tail pool granules are unmapped and the slot layout is trimmed before mapping the KV chunk, with the hot/scratch split recomputed from the scratch policy and a `kMinPoolSlots` (24) floor; `reset()` frees the KV chunks, maps the borrowed pool granules back, and restores the original slot layout. Borrowed-prefill (`pp_begin`) is skipped while elastic KV can still grow. In decode batches (`T <= 8`) the pool admits missing experts into hot slots when the whole batch fits; otherwise it processes them sequentially in groups through the uniform scratch region, so small pools cannot deadlock even with `--cpu-experts 0`.
 
 ## Separate CMake builds
 

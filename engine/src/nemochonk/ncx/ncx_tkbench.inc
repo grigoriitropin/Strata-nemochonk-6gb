@@ -45,6 +45,8 @@ static int cmd_tkbench(Engine& e) {
         CK(cudaMemcpy(e.d_gdp_onorm, h.data(), (size_t)DG * 2, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(e.d_zroute, h.data(), (size_t)LAT * 2, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(e.d_gdp_fused, h.data(), (size_t)GDP_FUSED * 2 > h.size() * 2 ? h.size() * 2 : (size_t)GDP_FUSED * 2, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(e.d_gdp_decay, h.data(), (size_t)DD * 2, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(e.d_gdp_beta, h.data(), (size_t)DB * 2, cudaMemcpyHostToDevice));
         CK(cudaMemset(e.d_streams, 0, (size_t)R * H * 4));
     }
     auto tm = [&](const char* name, const std::function<void()>& f, int count = 1) {
@@ -91,7 +93,11 @@ static int cmd_tkbench(Engine& e) {
     const QLin& wi = l.gdp.w_in;
     tm("wide_read_rmsnorm (T=1)", [&] { nc_wide_read_rmsnorm(e.d_streams, l.a_read, l.attn_norm, e.d_normed, 1, H, R, EPS, st, false, nullptr); }, 44 + n_moe + 44);
     tm("wide_write (T=1)", [&] { nc_wide_write(e.d_streams, e.d_mixer, nullptr, l.a_write, l.a_ret, MAX_FORGET, 1, H, R, st, false); }, 44 + 44);
-    tm("gdp w_in GEMV 18528x3072", [&] { e.qlin(wi, e.d_normed, 1, e.d_gdp_fused); }, n_gm);
+    {
+        char lab[96];
+        std::snprintf(lab, sizeof lab, "gdp w_in GEMV %dx%d", wi.N, wi.K);
+        tm(lab, [&] { e.qlin(wi, e.d_normed, 1, e.d_gdp_fused); }, n_gm);
+    }
     auto split_gemv = [&](const QLin& w, const bf16* x, bf16* y) {
         if (w.kind == QLin::Q_INT8) {
             ncx::launch_xprep(x, 1, w.K, w.fwht, e.d_xh, st);
@@ -135,8 +141,10 @@ static int cmd_tkbench(Engine& e) {
         nc_gdp_conv1d_silu_qkv(e.d_gdp_fused, e.d_gdp_qc, l.gdp.q_conv, l.gdp.conv_w, DQ, e.d_gdp_fused + DQ, e.d_gdp_kc, l.gdp.k_conv, l.gdp.conv_w + (size_t)DQ * 4, DK,
                                e.d_gdp_fused + DQ + DK, e.d_gdp_vc, l.gdp.v_conv, l.gdp.conv_w + (size_t)(DQ + DK) * 4, DV, 1, st);
     }, n_gm);
+    const bf16* dec_p = l.gdp.split_decay ? e.d_gdp_decay : e.d_gdp_fused + DQ + DK + DV + DG;
+    const bf16* beta_p = l.gdp.split_decay ? e.d_gdp_beta : e.d_gdp_fused + DQ + DK + DV + DG + DD;
     tm("gdp recurrence", [&] {
-        nc_gdp_recurrence(e.d_gdp_qc, e.d_gdp_kc, e.d_gdp_vc, e.d_gdp_fused + DQ + DK + DV + DG, e.d_gdp_fused + DQ + DK + DV + DG + DD, l.gdp.A_log, l.gdp.dt_bias, l.gdp.ssm,
+        nc_gdp_recurrence(e.d_gdp_qc, e.d_gdp_kc, e.d_gdp_vc, dec_p, beta_p, l.gdp.A_log, l.gdp.dt_bias, l.gdp.ssm,
                           e.d_gdp_o, 1, GDP_HEADS, GDP_QK, GDP_V, GDP_HH, -1e30f, st, false, false);
     }, n_gm);
     tm("gdp o_norm_gated", [&] { nc_gdp_o_norm_gated(e.d_gdp_o, e.d_gdp_fused + DQ + DK + DV, l.gdp.o_norm, e.d_gdp_onorm, 1, GDP_HEADS, GDP_V, EPS, st); }, n_gm);

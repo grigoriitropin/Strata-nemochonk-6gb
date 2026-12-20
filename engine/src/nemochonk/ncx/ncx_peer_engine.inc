@@ -14,7 +14,11 @@ void Engine::setup_experts_peer() {
     const size_t used_now = tb - fb;
     size_t budget_total = tb;
     if (vram_cap_gib > 0) budget_total = std::min<size_t>(tb, (size_t)(vram_cap_gib * 1073741824.0));
-    const size_t reserve0 = (size_t)(acfg.reserve_gib * 1073741824.0) + (96ull << 20);
+    int ndsa = 0;
+    for (const auto& l : L) if (l.mixer == 2) ++ndsa;
+    const uint64_t kv_init = kv_unbacked() ? elastic_kv_initial_bytes(ndsa, max_ctx, Tmax, kv_elastic ? (uint64_t)kv_arena.granule() : 0) : 0;
+    kv_elastic_baseline = kv_init;
+    const size_t reserve0 = (size_t)(acfg.reserve_gib * 1073741824.0) + (96ull << 20) + (size_t)kv_init;
     uint64_t cap[2];
     cap[0] = budget_total > used_now + reserve0 ? budget_total - used_now - reserve0 : 0;
     {
@@ -27,7 +31,7 @@ void Engine::setup_experts_peer() {
         size_t b1 = t1;
         if (vram_cap1_gib > 0) b1 = std::min<size_t>(t1, (size_t)(vram_cap1_gib * 1073741824.0));
         const size_t used1 = t1 - f1;
-        const size_t reserve1 = (size_t)(0.375 * 1073741824.0) + (96ull << 20);
+        const size_t reserve1 = (size_t)(acfg.reserve_gib * 1073741824.0) + (96ull << 20);
         cap[1] = b1 > used1 + reserve1 ? b1 - used1 - reserve1 : 0;
     }
     double share0 = peer_share0 > 0 ? peer_share0 : 0.25;

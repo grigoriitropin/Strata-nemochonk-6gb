@@ -5,10 +5,29 @@
 // context is 10 GiB, a 4K one 40 MiB: the arena maps only what the positions in use need, so the footprint follows the
 // context in both directions (the shrink happens in reset()). The kernels see one contiguous pointer per tensor.
 #pragma once
+#include <cstddef>
+namespace ncx {
+
+// Shared by the arena and the VRAM planner: one KV region maps multiples of the VMM granule; ensure(tokens)
+// grows a region at least 8 MiB past what is mapped (or to the token need), never past its full-context reservation.
+inline size_t kv_arena_round_up(size_t n, size_t gran) {
+    if (gran <= 1) return n;
+    return ((n + gran - 1) / gran) * gran;
+}
+inline size_t kv_arena_region_target(size_t tokens, size_t bytes_per_token, size_t mapped, size_t reserved, size_t gran) {
+    const size_t need = kv_arena_round_up(tokens * bytes_per_token, gran);
+    if (need <= mapped) return mapped;
+    const size_t grow = mapped + (8ull << 20);
+    const size_t want = need > grow ? need : grow;
+    const size_t target = kv_arena_round_up(want, gran);
+    return target < reserved ? target : reserved;
+}
+
+}  // namespace ncx
+
 #if defined(STRATA_USE_HIP)
 // AMD: the CUDA driver VMM API is not available. HIP builds use ncx_elastic_hip.hpp (ElasticBuf, NCX_ELASTIC_KV=1, self-tested: off where the chunks alias,
 // i.e. TheRock 10.2 on Windows); this stub keeps the engine code that talks to a KvArena compiling and always reports "unavailable".
-#include <cstddef>
 namespace ncx {
 class KvArena {
 public:
@@ -19,6 +38,7 @@ public:
     void shrink(size_t) {}
     size_t mapped_bytes() const { return 0; }
     size_t reserved_bytes() const { return 0; }
+    size_t growth_bytes(size_t) const { return 0; }
 };
 }  // namespace ncx
 #else
@@ -58,7 +78,7 @@ public:
         const auto& a = strata::nemochonk::NcVmmApi::get();
         Region r;
         r.bytes_per_token = bytes_per_token;
-        r.reserved = round_up(max_tokens_ * bytes_per_token);
+        r.reserved = kv_arena_round_up(max_tokens_ * bytes_per_token, gran_);
         if (a.reserve(&r.va, r.reserved, gran_, 0, 0) != CUDA_SUCCESS) return nullptr;
         regions_.push_back(r);
         return (void*)r.va;
@@ -68,11 +88,9 @@ public:
     bool ensure(size_t tokens) {
         const auto& a = strata::nemochonk::NcVmmApi::get();
         for (auto& r : regions_) {
-            const size_t need = round_up(tokens * r.bytes_per_token);
-            if (need <= r.mapped) continue;
             // grow in steps of at least 8 MiB (fewer driver calls), never past the reservation
-            size_t target = std::min(r.reserved, std::max<size_t>(need, r.mapped + ((size_t)8 << 20)));
-            target = round_up(target);
+            const size_t target = kv_arena_region_target(tokens, r.bytes_per_token, r.mapped, r.reserved, gran_);
+            if (target <= r.mapped) continue;
             const size_t add = target - r.mapped;
             CUmemAllocationProp prop{};
             prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -110,6 +128,15 @@ public:
         size_t t = 0;
         for (const auto& r : regions_) t += r.mapped;
         return t;
+    }
+    // physical bytes ensure(tokens) would add now (0 when every region already covers the position)
+    size_t growth_bytes(size_t tokens) const {
+        size_t now = 0, target = 0;
+        for (const auto& r : regions_) {
+            now += r.mapped;
+            target += kv_arena_region_target(tokens, r.bytes_per_token, r.mapped, r.reserved, gran_);
+        }
+        return target > now ? target - now : 0;
     }
     size_t reserved_bytes() const {
         size_t t = 0;

@@ -210,7 +210,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) 
         if (has_img) { std::printf("ERR images_not_enabled\n"); std::fflush(stdout); continue; }
         if ((int)ids.size() >= e.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
         std::mt19937_64 rng(seed);
-        const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
+        const uint64_t h0 = e.tier.hits, m0 = e.tier.misses, c0 = e.tier.cpu_expert_calls;
 
         // ---- choose the checkpoint to resume from ----
         int reused = 0;
@@ -265,14 +265,14 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) 
             live.resize((size_t)o);
             prune();
             std::printf("DONE 0 %d %.2f 0.00 stopped %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
-                        (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0));
+                        (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0 + e.tier.cpu_expert_calls - c0));
             std::fflush(stdout);
             continue;
         }
         add_ckpt();  // end of prompt
         if (max_new == 0) {
             std::printf("DONE 0 %d %.2f 0.00 length %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
-                        (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0));
+                        (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0 + e.tier.cpu_expert_calls - c0));
             std::fflush(stdout);
             continue;
         }
@@ -301,7 +301,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) 
         const double tg_ms = (now_s() - tg0) * 1000.0;
         add_ckpt();  // end of generation (covers the prompt and every token fed back)
         std::printf("DONE %d %d %.2f %.2f %s %d %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, reused, (unsigned long long)(e.tier.hits - h0),
-                    (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0));
+                    (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0 + e.tier.cpu_expert_calls - c0));
         std::fflush(stdout);
     }
     rd.detach();
