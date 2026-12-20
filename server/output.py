@@ -1,0 +1,416 @@
+"""Incremental parser for NemoChonk model output and stop-sequence filtering.
+
+The model writes reasoning as `[THINK]...[/THINK]` and tool calls as
+`[TOOL_CALLS]NAME[ARGS]{json}` (one tag pair per call, or the accepted array form
+`[TOOL_CALLS][{"name": ..., "arguments": {...}}, ...]`).  Events are yielded only
+when whole tags / calls are known, so a partial marker is never emitted.
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+THINK = "[THINK]"
+THINK_END = "[/THINK]"
+CALLS = "[TOOL_CALLS]"
+ARGS = "[ARGS]"
+
+MAX_NAME_CHARS = 256
+MAX_ARGS_CHARS = 4 * 1024 * 1024
+MAX_GAP_CHARS = 64
+
+_NAME_STOPS = (ARGS, CALLS, THINK, THINK_END)
+_ARRAY_OPEN = re.compile(r"\[\s*\{")
+_ARRAY_WAIT = re.compile(r"\[\s+")
+
+
+def _partial_at(buf: str, tags: tuple[str, ...]) -> int:
+    """Start of a suffix of `buf` that is a proper prefix of one of `tags`, or -1."""
+    start = max(0, len(buf) - max(len(t) for t in tags) + 1)
+    c = buf.find("[", start)
+    while c >= 0:
+        tail = buf[c:]
+        if any(t.startswith(tail) and t != tail for t in tags):
+            return c
+        c = buf.find("[", c + 1)
+    return -1
+
+
+def _earliest(buf: str, tags: tuple[str, ...]) -> tuple[int, str | None]:
+    best, which = -1, None
+    for tag in tags:
+        pos = buf.find(tag)
+        if pos >= 0 and (best < 0 or pos < best):
+            best, which = pos, tag
+    return best, which
+
+
+def _scan_balanced(s: str, open_ch: str, close_ch: str) -> int:
+    """Index past the balanced value at the start of `s`.
+
+    -1 while not closed yet, -2 when `s` does not start with `open_ch`, and -2 for a
+    mismatched closing character.
+    """
+    i = 0
+    while i < len(s) and s[i].isspace():
+        i += 1
+    if i >= len(s):
+        return -1
+    if s[i] != open_ch:
+        return -2
+    depth = 0
+    in_str = False
+    esc = False
+    for k in range(i, len(s)):
+        ch = s[k]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+            if depth == 0:
+                return k + 1 if ch == close_ch else -2
+    return -1
+
+
+class OutputParser:
+    """Stateful NemoChonk output parser.
+
+    Feed text with `feed(text)` and close with `feed("", final=True)` (or `finish()`).
+    Each returned event is one of:
+      ("reasoning", text)
+      ("content", text)
+      ("tool_call", name, canonical_json_arguments)
+    """
+
+    def __init__(self, *, max_args_chars: int = MAX_ARGS_CHARS,
+                 tools: Any = None, declared_only: bool = False):
+        self.state = "text"  # text | think | name | args | array
+        self.buf = ""
+        self.name = ""
+        self.calls = 0
+        self.max_args_chars = max_args_chars
+        self._call_text = ""
+        self.declared_only = bool(declared_only)
+        self.schemas: set[str] = set()
+        for tool in tools or ():
+            if isinstance(tool, str):
+                name = tool
+            elif isinstance(tool, dict):
+                fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+                name = fn.get("name")
+            else:
+                name = None
+            if isinstance(name, str) and name:
+                self.schemas.add(name)
+
+    def _callable(self, name: str) -> bool:
+        if not self.schemas:
+            return not self.declared_only
+        return name in self.schemas
+
+    @property
+    def in_think(self) -> bool:
+        return self.state == "think"
+
+    def feed(self, text: str = "", final: bool = False) -> list[tuple]:
+        self.buf += text
+        out: list[tuple] = []
+        while self._step(out, final):
+            pass
+        if final:
+            self._flush(out)
+        return [ev for ev in out if ev[0] != "content" or ev[1]]
+
+    def finish(self) -> list[tuple]:
+        return self.feed("", final=True)
+
+    @staticmethod
+    def _hold_or_pass(buf_holder: "OutputParser", tags: tuple[str, ...], kind: str,
+                      out: list[tuple], final: bool) -> bool:
+        hold = -1 if final else _partial_at(buf_holder.buf, tags)
+        end = len(buf_holder.buf) if hold < 0 else hold
+        if end:
+            out.append((kind, buf_holder.buf[:end]))
+            buf_holder.buf = buf_holder.buf[end:]
+        return False
+
+    def _step(self, out: list[tuple], final: bool) -> bool:
+        state = self.state
+        if state == "text":
+            i, tag = _earliest(self.buf, (THINK, CALLS))
+            if tag is None:
+                stray = self.buf.find(THINK_END)
+                if stray >= 0:
+                    if stray:
+                        out.append(("content", self.buf[:stray]))
+                    self.buf = self.buf[stray + len(THINK_END):]
+                    return True
+                return self._hold_or_pass(self, (THINK, CALLS, THINK_END), "content", out, final)
+            stray = self.buf.find(THINK_END)
+            if 0 <= stray < i:
+                out.append(("content", self.buf[:stray]))
+                self.buf = self.buf[stray + len(THINK_END):]
+                return True
+            if i:
+                out.append(("content", self.buf[:i]))
+            self.buf = self.buf[i + len(tag):]
+            if tag == THINK:
+                self.state = "think"
+            else:
+                self.state, self.name, self._call_text = "name", "", CALLS
+            return True
+        if state == "think":
+            i = self.buf.find(THINK_END)
+            if i < 0:
+                return self._hold_or_pass(self, (THINK_END,), "reasoning", out, final)
+            if i:
+                out.append(("reasoning", self.buf[:i]))
+            self.buf = self.buf[i + len(THINK_END):]
+            self.state = "text"
+            return True
+        if state == "name":
+            return self._step_name(out, final)
+        if state == "args":
+            return self._step_args(out, final)
+        if state == "array":
+            return self._step_array(out, final)
+        return False
+
+    def _abort(self, out: list[tuple]) -> None:
+        if self._call_text:
+            out.append(("content", self._call_text))
+        self._call_text, self.name, self.state = "", "", "text"
+
+    def _step_name(self, out: list[tuple], final: bool) -> bool:
+        stripped = self.buf.lstrip()
+        if not self.name and stripped.startswith("["):
+            if _ARRAY_OPEN.match(stripped):
+                self.state = "array"
+                return True
+            if (stripped == "[" or _ARRAY_WAIT.fullmatch(stripped)) and not final:
+                return False
+        i, tag = _earliest(self.buf, _NAME_STOPS)
+        if tag is None:
+            if len(self.name) + len(self.buf) > MAX_NAME_CHARS:
+                self._call_text += self.buf
+                self.buf = ""
+                self._abort(out)
+                return False
+            if final:
+                self._call_text += self.buf
+                self.name += self.buf
+                self.buf = ""
+                self._abort(out)
+                return False
+            hold = _partial_at(self.buf, _NAME_STOPS)
+            end = len(self.buf) if hold < 0 else hold
+            self.name += self.buf[:end]
+            self._call_text += self.buf[:end]
+            self.buf = self.buf[end:]
+            return False
+        self.name += self.buf[:i]
+        self._call_text += self.buf[:i]
+        self.buf = self.buf[i + len(tag):]
+        if tag == ARGS:
+            if not self.name.strip() or len(self.name) > MAX_NAME_CHARS or any(c in self.name for c in "<>\n"):
+                self._call_text += tag
+                self._abort(out)
+                return True
+            self._call_text += tag
+            self.state = "args"
+            return True
+        # Another structural tag before [ARGS]: not a call; that tag is read again as text.
+        self.buf = tag + self.buf
+        self._abort(out)
+        return True
+
+    def _step_args(self, out: list[tuple], final: bool) -> bool:
+        end = _scan_balanced(self.buf, "{", "}")
+        if end == -2:
+            stripped = self.buf.lstrip()
+            nxt, _tag = _earliest(stripped, (CALLS, THINK, THINK_END))
+            if not final and nxt < 0 and any(t.startswith(stripped) for t in (CALLS, THINK, THINK_END)):
+                return False
+            if not stripped or nxt == 0:
+                if not stripped and not final and len(self.buf) <= MAX_GAP_CHARS:
+                    return False
+                consumed = self.buf[:len(self.buf) - len(stripped)]
+                self.buf = stripped
+                self._emit(out, "{}", consumed)
+                return True
+            self._call_text += self.buf[:len(self.buf) - len(stripped)]
+            self.buf = stripped
+            self._abort(out)
+            return True
+        if end == -1:
+            if not self.buf.strip():
+                if final or len(self.buf) > MAX_GAP_CHARS:
+                    consumed = self.buf
+                    self.buf = ""
+                    self._emit(out, "{}", consumed)
+                    return True
+                return False
+            if len(self.buf) > self.max_args_chars:
+                return self._abort_unclosed_args(out)
+            if final:
+                return self._abort_unclosed_args(out)
+            return False
+        raw_full, self.buf = self.buf[:end], self.buf[end:]
+        raw = raw_full.strip()
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            obj = None
+        if not isinstance(obj, dict):
+            self._call_text += raw
+            self._abort(out)
+            return True
+        self._emit(out, json.dumps(obj, ensure_ascii=False), raw_full)
+        return True
+
+    def _abort_unclosed_args(self, out: list[tuple]) -> bool:
+        """Emit a malformed call as text; at end of stream, resync on a following call.
+
+        A broken quote in the first call's JSON otherwise makes a quote-aware scan
+        treat every later [TOOL_CALLS] block as string content until the reply ends.
+        """
+        pos = self.buf.find(CALLS)
+        if pos >= 0:
+            self._call_text += self.buf[:pos]
+            self.buf = self.buf[pos:]
+            self._abort(out)
+            return True
+        self._call_text += self.buf
+        self.buf = ""
+        self._abort(out)
+        return False
+
+    def _emit(self, out: list[tuple], args_json: str, raw_text: str = "") -> None:
+        name = self.name.strip()
+        if not self._callable(name):
+            out.append(("content", self._call_text + raw_text))
+            self.state, self.name, self._call_text = "text", "", ""
+            return
+        out.append(("tool_call", name, args_json))
+        self.calls += 1
+        self.state, self.name, self._call_text = "text", "", ""
+
+    def _step_array(self, out: list[tuple], final: bool) -> bool:
+        end = _scan_balanced(self.buf, "[", "]")
+        if end == -2 or (end == -1 and final):
+            self._call_text += self.buf
+            self.buf = ""
+            self._abort(out)
+            return False
+        if end == -1:
+            if len(self.buf) > self.max_args_chars:
+                self._call_text += self.buf
+                self.buf = ""
+                self._abort(out)
+            return False
+        raw, self.buf = self.buf[:end].strip(), self.buf[end:]
+        try:
+            items = json.loads(raw)
+        except ValueError:
+            items = None
+        valid = (
+            isinstance(items, list)
+            and bool(items)
+            and all(
+                isinstance(x, dict)
+                and isinstance(x.get("name"), str)
+                and isinstance(x.get("arguments", {}), (dict, str))
+                for x in items
+            )
+        )
+        if not valid:
+            self._call_text += raw
+            self._abort(out)
+            return True
+        for item in items:
+            name = item["name"].strip()
+            raw_args = item.get("arguments", {})
+            args = raw_args
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    args = None
+            if (
+                not isinstance(args, dict)
+                or not name
+                or len(name) > MAX_NAME_CHARS
+                or any(c in name for c in "<>\n")
+                or not self._callable(name)
+            ):
+                shown = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
+                out.append(("content", CALLS + item["name"] + ARGS + shown))
+                continue
+            out.append(("tool_call", name, json.dumps(args, ensure_ascii=False)))
+            self.calls += 1
+        self.state, self.name, self._call_text = "text", "", ""
+        return True
+
+    def _flush(self, out: list[tuple]) -> None:
+        if self.buf:
+            kind = "reasoning" if self.state == "think" else "content"
+            out.append((kind, self.buf))
+            self.buf = ""
+        self.state = "text" if self.state != "think" else "think"
+
+
+class StopFilter:
+    """Cut generated content at the first stop string without leaking a partial match."""
+
+    def __init__(self, stops: list[str]):
+        self.stops = [s for s in stops if isinstance(s, str) and s]
+        self.max_len = max((len(s) for s in self.stops), default=0)
+        self.buf = ""
+        self.hit: str | None = None
+
+    def feed(self, text: str) -> str:
+        if self.hit is not None or not text:
+            return ""
+        if not self.stops:
+            return text
+        data = self.buf + text
+        earliest = -1
+        hit_stop: str | None = None
+        for stop in self.stops:
+            pos = data.find(stop)
+            if pos >= 0 and (earliest < 0 or pos < earliest):
+                earliest = pos
+                hit_stop = stop
+        if earliest >= 0:
+            self.hit = hit_stop
+            self.buf = ""
+            return data[:earliest]
+        hold = 0
+        for length in range(min(len(data), self.max_len - 1), 0, -1):
+            suffix = data[-length:]
+            if any(stop.startswith(suffix) for stop in self.stops):
+                hold = length
+                break
+        if hold:
+            self.buf = data[-hold:]
+            return data[:-hold]
+        self.buf = ""
+        return data
+
+    def flush(self) -> str:
+        if self.hit is not None:
+            self.buf = ""
+            return ""
+        out = self.buf
+        self.buf = ""
+        return out
