@@ -46,8 +46,12 @@ and about 51 GiB RSS during serving.
 
 - `POST /v1/chat/completions` — OpenAI Chat Completions, non-streaming JSON and
   SSE (`stream: true`, `stream_options.include_usage`).
-- `GET /v1/models` and `GET /v1/models/{id}`
-- `GET /health` and `GET /v1/health`
+- `GET /v1/models` and `GET /v1/models/{id}` — includes the Strata/llama.cpp
+  metadata fields (`meta.n_ctx`, `max_model_len`, `context_length`,
+  `max_context_length`, `limit`, `architecture`), so clients such as `pi-strata`
+  discover the model and its window.
+- `GET /v1/status`, `GET /health` and `GET /v1/health` — `/v1/status` reports
+  `service: "strata"`, the model window, loaded state and serial concurrency.
 
 Supported request features:
 
@@ -66,7 +70,11 @@ Unsupported features are rejected explicitly with HTTP 400 (rather than
 silently ignored): images/audio, `.gguf` paths, non-text `response_format`,
 `logprobs`/`top_logprobs`, penalties, `logit_bias`, `n != 1`, forced/named
 `tool_choice`, `parallel_tool_calls: false`, predictions, built-in web search,
-legacy functions, and unknown request fields.
+legacy functions, and unknown request fields. The Strata-only hints sent by
+`pi-strata` (`reasoning_budget_tokens`, `strata_session`, `strata_yield`,
+`strata_yield_tools`, `strata_checkpoint`, `strata_drop`, `strata_prefix`,
+`strata_priority`) are accepted and ignored because `ncx serve` has no
+equivalent session, priority, pinning or thinking-budget controls.
 
 ## Test
 

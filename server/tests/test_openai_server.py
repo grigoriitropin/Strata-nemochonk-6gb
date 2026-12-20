@@ -916,11 +916,27 @@ class HttpServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         models = json.loads(data)
         self.assertEqual(models["object"], "list")
-        self.assertEqual(models["data"][0]["id"], "Test-NemoChonk")
-        self.assertEqual(models["data"][0]["context_length"], 4096)
+        model = models["data"][0]
+        self.assertEqual(model["id"], "Test-NemoChonk")
+        self.assertEqual(model["context_length"], 4096)
+        self.assertEqual(model["status"], {"value": "loaded"})
+        self.assertEqual(model["max_model_len"], 4096)
+        self.assertEqual(model["max_context_length"], 4096)
+        self.assertEqual(model["limit"], {"context": 4096, "output": 4088})
+        self.assertEqual(model["meta"], {"n_ctx": 4096, "llamaswap": {"max_output_tokens": 4088}})
+        self.assertEqual(model["architecture"], {"input_modalities": ["text"], "output_modalities": ["text"]})
         status, data = harness.request("GET", "/v1/models/Test-NemoChonk")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(data)["id"], "Test-NemoChonk")
+        status, data = harness.request("GET", "/v1/status")
+        self.assertEqual(status, 200)
+        server_status = json.loads(data)
+        self.assertEqual(server_status["service"], "strata")
+        self.assertEqual(server_status["model"], "Test-NemoChonk")
+        self.assertTrue(server_status["loaded"])
+        self.assertEqual(server_status["context"], {"native": 4096, "max_positions": 4096})
+        self.assertEqual(server_status["cache_max_tokens"], 4096)
+        self.assertEqual(server_status["concurrency"], {"serving": 1, "requested": 1})
         status, _ = harness.request("GET", "/v1/models/nope")
         self.assertEqual(status, 404)
         status, _ = harness.request("GET", "/missing")
@@ -967,6 +983,40 @@ class HttpServerTests(unittest.TestCase):
             prepare_chat_request({"messages": [{"role": "user", "content": "hi"}], "service_tier": "gold"})
         with self.assertRaises(ValueError):
             prepare_chat_request({"messages": [{"role": "user", "content": "hi"}], "prompt_cache_key": ["x"]})
+        prepared = prepare_chat_request({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "high",
+            "reasoning_budget_tokens": 1024,
+            "strata_session": "session-1",
+            "strata_yield": True,
+            "strata_yield_tools": ["subagent"],
+            "strata_checkpoint": False,
+            "strata_drop": True,
+            "strata_prefix": {"messages": 1},
+            "strata_priority": 3,
+        })
+        self.assertEqual(prepared.effort, "high")
+
+    def test_pi_strata_hints_are_accepted(self) -> None:
+        harness, tok = self.make_harness([])
+        tokens = tok.encode("ok", parse_special=True)
+        harness.close()
+        harness, _tok = self.make_harness(tokens)
+        status, body = harness.chat({
+            "model": "Test-NemoChonk",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "low",
+            "reasoning_budget_tokens": 1024,
+            "strata_session": "session-1",
+            "strata_yield": False,
+            "strata_yield_tools": ["subagent"],
+            "strata_checkpoint": False,
+            "strata_drop": True,
+            "strata_prefix": {"messages": 1},
+            "strata_priority": 3,
+        })
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["choices"][0]["message"]["content"], "ok")
 
     def test_context_overflow(self) -> None:
         harness, _tok = self.make_harness([], ctx=64)

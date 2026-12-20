@@ -1,8 +1,9 @@
 """Minimal OpenAI-compatible HTTP support for NemoChonk `.strata` packs.
 
 The server owns one `ncx serve` process, renders the pack's own chat template and
-tokenizer, and exposes POST /v1/chat/completions (JSON and SSE), GET /v1/models and
-GET /health.  Unsupported features are rejected explicitly with HTTP 400.
+tokenizer, and exposes POST /v1/chat/completions (JSON and SSE), GET /v1/models,
+GET /v1/status and GET /health.  Unsupported features are rejected explicitly with
+HTTP 400; pi-strata's Strata-only request hints are accepted and ignored.
 """
 from __future__ import annotations
 
@@ -54,7 +55,20 @@ DEFAULT_READY_TIMEOUT_S = 1800.0
 SERVICE_TIERS = ("auto", "standard_only", "default", "flex", "priority", "scale")
 SERVICE_TIER_REPORTED = "standard"
 
-ALLOWED_FIELDS = frozenset({
+# pi-strata sends these Strata-only hints with requests (session tracking, checkpoint
+# policy, shared-prefix pinning, priority, thinking budget). ncx serve has no
+# equivalents, so accept and ignore them while still rejecting unknown fields.
+STRATA_HINT_FIELDS = frozenset({
+    "reasoning_budget_tokens",
+    "strata_session",
+    "strata_yield",
+    "strata_yield_tools",
+    "strata_checkpoint",
+    "strata_drop",
+    "strata_prefix",
+    "strata_priority",
+})
+ALLOWED_FIELDS = STRATA_HINT_FIELDS | frozenset({
     "model",
     "messages",
     "stream",
@@ -589,13 +603,30 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
                 "status": status,
                 "arch": "nemochonk",
                 "model": self.state.model_id,
-                "max_ctx": self.state.engine.max_ctx if st == "ready" else self.state.ctx,
+                "max_ctx": self._context_window(),
                 "requests_served": self.state.requests_served,
                 "engine_state": st,
             }
             if status == "error":
                 payload["error"] = self.state.engine.failure or self.state.engine.stderr_tail()[-800:]
             self._send_json(http_status, payload)
+            return
+        if path == "/v1/status":
+            st = self.state.engine.state
+            ctx = self._context_window()
+            self._send_json(200, {
+                "service": "strata",
+                "model": self.state.model_id,
+                "loaded": st == "ready",
+                "engine": "strata-nemochonk",
+                "engine_state": st,
+                "context": {"native": ctx, "max_positions": ctx},
+                "cache_max_tokens": ctx,
+                "concurrency": {"serving": 1, "requested": 1},
+                "dialects": ["/v1/chat/completions"],
+                "vision": {"enabled": False, "available": False, "error": None},
+                "activity": {"requests": self.state.requests_served},
+            })
             return
         if path in ("/v1/models", "/models"):
             self._send_json(200, {
@@ -613,14 +644,26 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
             return
         self._send_error(404, "not found", "not_found")
 
+    def _context_window(self) -> int:
+        return self.state.engine.max_ctx if self.state.engine.state == "ready" else self.state.ctx
+
     def _model_object(self) -> dict[str, Any]:
-        context = self.state.engine.max_ctx if self.state.engine.state == "ready" else self.state.ctx
+        context = self._context_window()
+        state = self.state.engine.state
+        status = "loaded" if state == "ready" else ("loading" if state == "starting" else "error")
+        output_cap = max(0, context - 8)  # advisory: Strata reports context less its 8-token margin
         return {
             "id": self.state.model_id,
             "object": "model",
             "created": self.state.created,
             "owned_by": "strata-nemochonk",
             "context_length": context,
+            "status": {"value": status},
+            "max_model_len": context,
+            "max_context_length": context,
+            "limit": {"context": context, "output": output_cap},
+            "meta": {"n_ctx": context, "llamaswap": {"max_output_tokens": output_cap}},
+            "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
         }
 
     def do_POST(self) -> None:
