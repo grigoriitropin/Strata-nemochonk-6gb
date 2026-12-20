@@ -85,7 +85,7 @@ See `nc_main.cpp` (`print_usage`) for the full option list.
 - `S8_K` is re-laid out on the GPU into int8 plus per-64 scales;
 - other trunk codecs fall back to BF16;
 - the embedding table stays in host RAM;
-- routed experts stay packed in VRAM where loaded and are decoded on the fly (`S2_E8P`, `S3_K`, `MXFP4`); pool misses can be computed on the CPU by `ncx_cpu_expert`.
+- routed experts stay packed in VRAM where loaded and are decoded on the fly (`S2_E8P`, `S3_K`, `MXFP4`); pool misses can be computed on the CPU by `ncx_cpu_expert` (the default worker count is one per physical core; `--cpu-experts N` overrides it).
 
 ### Commands
 

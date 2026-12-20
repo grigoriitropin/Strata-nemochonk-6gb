@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <set>
 #include <string>
+#include <utility>
 #endif
 
 
@@ -548,6 +549,45 @@ int nc_usable_cpu_count() {
 #if defined(__linux__)
     const std::vector<int> cpus = affinity_cpus();
     if (!cpus.empty()) return static_cast<int>(cpus.size());
+#endif
+    return std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+}
+
+int nc_physical_cpu_count() {
+#if defined(__linux__)
+    const std::vector<int> cpus = affinity_cpus();
+    if (!cpus.empty()) {
+        std::set<std::pair<long, long>> cores;
+        int unknown = 0;
+        for (int cpu : cpus) {
+            char path[160];
+            std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/online", cpu);
+            FILE* f = std::fopen(path, "r");
+            long online = 1;
+            if (f) {
+                if (std::fscanf(f, "%ld", &online) != 1) online = 1;
+                std::fclose(f);
+            }
+            if (online == 0) continue;
+            long pkg = -1, core = -1;
+            std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", cpu);
+            f = std::fopen(path, "r");
+            if (f) {
+                if (std::fscanf(f, "%ld", &pkg) != 1) pkg = -1;
+                std::fclose(f);
+            }
+            std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/core_id", cpu);
+            f = std::fopen(path, "r");
+            if (f) {
+                if (std::fscanf(f, "%ld", &core) != 1) core = -1;
+                std::fclose(f);
+            }
+            if (pkg >= 0 && core >= 0) cores.emplace(pkg, core);
+            else ++unknown;
+        }
+        const int n = static_cast<int>(cores.size()) + unknown;
+        if (n > 0) return n;
+    }
 #endif
     return std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
 }

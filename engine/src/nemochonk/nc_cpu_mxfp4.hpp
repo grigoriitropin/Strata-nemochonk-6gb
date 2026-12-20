@@ -63,6 +63,9 @@ int nc_usable_cpu_count();
 // Default CpuMxfp4Pool size when --cpu-threads is not given. The pool's workers spin while they wait for work,
 // so this must not oversubscribe the CPUs counted by nc_usable_cpu_count(). Always >= 1.
 int nc_auto_cpu_threads();
+// Physical CPU cores available to this process: Linux topology from sysfs over the affinity mask, falling back
+// to the logical count when the topology cannot be read. Always >= 1.
+int nc_physical_cpu_count();
 
 // Runtime-dispatched K-quant CPU activation quantizer & dot products (used by CpuMxfp4Pool & unit tests)
 void nc_quant_f32_to_q8_1_cpu(const float* x, NcCpuActQ8_1* out, int K) noexcept;
