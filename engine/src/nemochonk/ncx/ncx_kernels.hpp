@@ -27,7 +27,7 @@ void launch_decode_bf16(int code, const uint8_t* src, int rows, int cols, bool f
                         __nv_bfloat16* out, cudaStream_t st);
 void launch_decode_f32(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p, float* out,
                        cudaStream_t st);
-extern void (*g_probe)(const char*);
+extern void (*g_probe)(const char*);  // optional phase hook for NCX_ERR_TRACE (null unless error tracing is enabled)
 extern int g_expert_mode;
 extern int g_trunk_dp;  // Ampere class: dp4a single-token trunk GEMV (ncx_sm86_trunk.cuh)
 extern int g_expert_i8;  // Ampere class (ncx_sm86_experts.cuh): 1 = int8 activations, 2 = 16-bit activations (two int8 planes); needs ExpertScratch::aq / as

@@ -360,7 +360,7 @@ void PeerExperts::begin_token(int T, float clamp) {
         for (int slot = 0; slot < n_moe_; ++slot) {
             k_pm_recv<<<1, 256, 0, s1_>>>(mb1, d_c1_, d_ids1_, (uint16_t*)d_lat1_, T);
             xs1_.z = d_lat1_;
-            { auto pr_ = g_probe; g_probe = nullptr;  // the engine probe records events on the primary stream
+            { auto pr_ = g_probe; g_probe = nullptr;  // keep the engine phase/error hook off peer graph capture
               set_expert_rows(T);
               launch_expert_pairs(d_tab1_ + (size_t)slot * n_exp_, d_ids1_, nullptr, T * 10, 10, clamp, d_e8p1_, xs1_, s1_);
               g_probe = pr_; }
@@ -523,7 +523,7 @@ void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bf
     }
     xs1_.z = d_lat1_;
     if (timing_) { if (!tev1_[0][slot]) { cudaEventCreate(&tev1_[0][slot]); cudaEventCreate(&tev1_[1][slot]); } cudaEventRecord(tev1_[0][slot], s1_); }
-    { auto pr_ = g_probe; g_probe = nullptr;  // the engine probe records events on the primary stream
+    { auto pr_ = g_probe; g_probe = nullptr;  // keep the engine phase/error hook off peer graph capture
       set_expert_rows(T);
       launch_expert_pairs(d_tab1_ + (size_t)slot * n_exp_, d_ids1_, nullptr, T * 10, 10, clamp, d_e8p1_, xs1_, s1_);
       g_probe = pr_; }

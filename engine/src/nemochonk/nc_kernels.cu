@@ -16,6 +16,8 @@
 
 namespace strata::nemochonk {
 
+void (*g_dsa_probe)(int) = nullptr;
+
 // ---- Runtime per-device SM capability cache ----
 static int g_dev_sm_cache[32] = {};
 
@@ -3032,6 +3034,7 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
         std::fprintf(stderr, "nc_dsa_indexer_topk: unsupported indexer key type %s\n", nc_kv_type_name(kv_type));
         std::exit(2);
     }
+    if (g_dsa_probe) g_dsa_probe(0);
 #if !defined(STRATA_USE_HIP)
     if (use_tc && T >= 16 && idx_dim == 128 && idx_heads <= 8) {
         dim3 grid_tc((max_kv + 31) / 32, (T + 31) / 32);
@@ -3050,8 +3053,10 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
         else k_dsa_indexer_scores_vec<false><<<grid, 128, 0, stream>>>(
             q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale);
     }
+    if (g_dsa_probe) g_dsa_probe(1);
 
     if (scores_only) return;
+    if (g_dsa_probe) g_dsa_probe(2);
     if (T == 1 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
         uint32_t* g_hist = topk_scratch;
         uint32_t* g_meta = topk_scratch + 2048;
@@ -3067,6 +3072,7 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
         k_dsa_radix_topk<<<T, 256, 0, stream>>>(
             score_scratch, max_kv, topk_out, pos_start, topk);
     }
+    if (g_dsa_probe) g_dsa_probe(3);
 }
 
 template <NcKvType KV>

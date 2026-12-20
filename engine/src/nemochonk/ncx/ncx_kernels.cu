@@ -369,7 +369,7 @@ __global__ void k_expert_combine(const float* __restrict__ y, const float* __res
 // int8 dp4a expert kernels (Ampere class); on AMD they run on v_dot4 (sudot4) through the hip_compat __dp4a, MXFP4 decode through v_perm
 #include "ncx_sm86_experts.cuh"
 
-void (*g_probe)(const char*) = nullptr;
+void (*g_probe)(const char*) = nullptr;  // optional phase hook for NCX_ERR_TRACE (set by the engine, null otherwise)
 int g_expert_i8 = 0;
 int g_trunk_dp = 0;
 int g_expert_mode = 0;  // kbench only: 1 = w1 kernel only, 2 = w2 kernel only

@@ -15,6 +15,9 @@
 
 namespace strata::nemochonk {
 
+// Optional NCX_PROF=1 hook around the DSA indexer scoring and selection launches (0/1 = begin/end score, 2/3 = begin/end select).
+extern void (*g_dsa_probe)(int);
+
 // Runtime SM capability query (cached per device): BF16-TC on sm_80+, FP16-TC on sm_70+, FP32-SIMT on sm < 70 (Pascal)
 bool nc_device_has_bf16_tc(int dev_id);
 bool nc_use_fp32_prefill(int dev_id);

@@ -26,6 +26,7 @@ struct NcxCkpt {
 static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
 
 static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
+    const double t0 = e.prof ? now_s() : 0.0;
     c.blob.resize(ncx_ckpt_layer_bytes() * 32);
     size_t off = 0;
     for (auto& l : e.L) {
@@ -40,9 +41,14 @@ static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
     }
     c.blob.resize(off);
     CK(cudaStreamSynchronize(e.st));
+    if (e.prof) {
+        const double ms = (now_s() - t0) * 1000.0;
+        std::fprintf(stderr, "[prof] {\"kind\":\"ckpt_save\",\"pos\":%d,\"ms\":%.3f}\n", (int)c.toks.size(), ms);
+    }
 }
 
 static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
+    const double t0 = e.prof ? now_s() : 0.0;
     size_t off = 0;
     for (auto& l : e.L) {
         if (l.mixer != 1) continue;
@@ -55,6 +61,10 @@ static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
     }
     CK(cudaStreamSynchronize(e.st));
     e.pos = (int)c.toks.size();
+    if (e.prof) {
+        const double ms = (now_s() - t0) * 1000.0;
+        std::fprintf(stderr, "[prof] {\"kind\":\"ckpt_restore\",\"pos\":%d,\"ms\":%.3f}\n", e.pos, ms);
+    }
 }
 
 static size_t ncx_lcp(const std::vector<int>& a, const std::vector<int>& b, size_t lim) {

@@ -38,6 +38,10 @@ for value in ("-1", "abc", "1x", "", "2147483648"):
     reject(["plan", "--model", "/nonexistent/pack.strata", "--ctx", "8192"], 2,
            "NCX_KV_CACHE_TOKENS must be a non-negative integer",
            env={"NCX_KV_OFFLOAD": "1", "NCX_KV_CACHE_TOKENS": value})
+for value in ("-1", "abc", "1x", "", "2047", "65537", "2147483648"):
+    reject(["plan", "--model", "/nonexistent/pack.strata", "--ctx", "8192"], 2,
+           "NCX_KV_WORK_ROWS must be an integer in [2048, 65536]",
+           env={"NCX_KV_OFFLOAD": "1", "NCX_KV_WORK_ROWS": value})
 
 for env_name in ("NCX_IDX_TYPE", "NCX_KV_TYPE"):
     for value in ("int8", "q8", "Q8_0", "", "bf16,q8_0"):
