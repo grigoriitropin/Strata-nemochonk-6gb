@@ -12,18 +12,39 @@
 //
 // Prefix reuse. The attention KV (DSA k/v/indexer keys) is positional and append-only, so a prefix of length L is reused by
 // setting pos = L. The recurrent GDP state (conv tails + SSM, ~28 MiB for all 32 layers) cannot be rolled back, so the engine keeps
-// checkpoints of it (host RAM) at: every 4096 prompt tokens, the end of each prompt, and the end of each generation. A request
-// resumes from the checkpoint with the longest token prefix common to the new prompt (it must leave >= 1 token to forward, to get
-// logits). Every checkpoint is also validated against the tokens that currently occupy the live KV, because a later request that
-// diverged overwrote the KV beyond its common prefix.
+// checkpoints of it (host RAM) at: every ckpt-every prompt tokens, turn boundaries, the end of each prompt, and the end of each
+// generation. A request resumes from the checkpoint with the longest token prefix common to the new prompt (it must leave >= 1
+// token to forward, to get logits). Every checkpoint is also validated against the tokens that currently occupy the live KV,
+// because a later request that diverged overwrote the KV beyond its common prefix. When KV offload is on, complete conversations
+// can also be parked in host RAM (tokens, running-state checkpoints, DSA K/V and indexer keys) and restored on a later request;
+// the oldest parked conversation is evicted to stay within the --park-mib budget.
+
+// Tekken v15 control token ids used for turn boundaries and the system-prompt root checkpoint.
+static constexpr int kNcxTokEos = 2;       // </s>
+static constexpr int kNcxTokInst = 3;      // [INST]
+static constexpr int kNcxTokInstEnd = 4;   // [/INST]
+
+struct NcxServeOpts {
+    bool prefix_cache = true;
+    int max_ckpts = 12;
+    int ckpt_every = 4096;      // periodic prompt checkpoint interval (0 = off)
+    int ckpt_root_min = 2048;   // save a pinned root checkpoint after the system/tools prefix (0 = off)
+    int park_mib = 2048;        // host RAM budget for parked conversations (0 = off; requires KV offload)
+    int park_min_tokens = 1024; // park only conversations of at least this many tokens
+};
 
 struct NcxCkpt {
     std::vector<int> toks;      // tokens covered by the state (size == pos)
     std::vector<uint8_t> blob;  // per GDP layer: q_conv, k_conv, v_conv, ssm
     uint64_t used = 0;
+    bool pinned = false;
 };
 
 static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
+
+static uint64_t ncx_ckpt_bytes(const NcxCkpt& c) {
+    return (uint64_t)c.blob.capacity() + (uint64_t)c.toks.capacity() * sizeof(int);
+}
 
 static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
     const double t0 = e.prof ? now_s() : 0.0;
@@ -73,6 +94,29 @@ static size_t ncx_lcp(const std::vector<int>& a, const std::vector<int>& b, size
     return i;
 }
 
+struct NcxParked {
+    std::vector<int> toks;       // live tokens (size L; KV and indexer keys cover [0, L))
+    std::vector<NcxCkpt> cks;    // running-state checkpoints valid for this parked KV image
+    std::vector<uint8_t> kv;     // per DSA layer in e.L order: K[0,L) then V[0,L) (kv row bytes each)
+    std::vector<uint8_t> ik;     // per DSA layer in e.L order: indexer keys[0,L)
+    uint64_t used = 0;
+    uint64_t bytes = 0;
+};
+
+static int ncx_prefix_split_pos(const int* ids, int prompt_len, int reused) {
+    if (!ids || prompt_len < 3) return -1;
+    for (int i = prompt_len - 2; i > reused; --i)
+        if (ids[i] == kNcxTokEos || ids[i] == kNcxTokInstEnd) return i + 1;
+    return -1;
+}
+
+static int ncx_root_pos(const std::vector<int>& ids, int root_min) {
+    if (root_min <= 0) return -1;
+    for (size_t i = 1; i < ids.size(); ++i)
+        if (ids[i] == kNcxTokInst) return (int)i >= root_min ? (int)i : -1;
+    return -1;
+}
+
 // host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
 static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
     const int NC = 512;
@@ -96,8 +140,21 @@ static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, flo
     return idx[0];
 }
 
-static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) {
-    if (max_ckpts < 1) max_ckpts = 1;
+static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
+    const bool prefix_cache = opt.prefix_cache;
+    const int max_ckpts = std::max(1, opt.max_ckpts);
+    const int ckpt_every = std::max(0, opt.ckpt_every);
+    const int ckpt_root_min = std::max(0, opt.ckpt_root_min);
+    const int park_min_tokens = std::max(0, opt.park_min_tokens);
+    const bool parking = prefix_cache && e.kvoff.on && opt.park_mib > 0;
+    const uint64_t park_budget = parking ? ((uint64_t)opt.park_mib << 20) : 0;
+    if (opt.park_mib > 0 && !parking) {
+        if (!prefix_cache) std::fprintf(stderr, "[ncx] conversation park disabled: --prefix-cache 0\n");
+        else if (!e.kvoff.on) std::fprintf(stderr, "[ncx] conversation park disabled: requires NCX_KV_OFFLOAD=1\n");
+    }
+    if (parking)
+        std::fprintf(stderr, "[ncx] conversation park: budget %d MiB, min tokens %d, checkpoints %d every %d, root >= %d\n",
+                     opt.park_mib, park_min_tokens, max_ckpts, ckpt_every, ckpt_root_min);
     struct Q {
         std::mutex mu;
         std::condition_variable cv;
@@ -139,28 +196,305 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) 
     std::fflush(stdout);
 
     std::vector<NcxCkpt> cks;
-    std::vector<int> live;  // tokens whose KV occupies positions [0, live.size())
+    std::vector<int> live;       // active tokens [0, e.pos)
+    std::vector<int> kv_tokens;  // physical KV/indexer token per position (-1 unknown)
     uint64_t clock = 0;
+    std::list<NcxParked> parked;
+    uint64_t parked_bytes = 0;
+    std::vector<Dsa*> dsa_layers;
+    const size_t park_kv_row = (size_t)nc_kv_row_bytes(ATT_HD, e.kv_type);
+    const size_t park_idx_row = (size_t)idx_key_row_bytes(e.idx_type);
+    if (parking) {
+        for (auto& l : e.L) if (l.mixer == 2) dsa_layers.push_back(&l.dsa);
+        if (dsa_layers.empty()) {
+            std::fprintf(stderr, "[ncx] conversation park disabled: no DSA layers\n");
+        }
+    }
     e.reset();
     std::vector<float> row(VOCAB);
-    auto prune = [&]() {
-        for (size_t i = 0; i < cks.size();) {
-            if (ncx_lcp(cks[i].toks, live, cks[i].toks.size()) < cks[i].toks.size()) cks.erase(cks.begin() + (long)i); else ++i;
-        }
+
+    auto sync_device = [&]() { CK(cudaDeviceSynchronize()); };
+
+    auto ckpt_valid = [&](const NcxCkpt& c) -> bool {
+        const size_t n = c.toks.size();
+        return n > 0 && kv_tokens.size() >= n && ncx_lcp(c.toks, kv_tokens, n) == n;
     };
-    auto add_ckpt = [&]() {
+    auto live_valid = [&]() -> bool {
+        return !live.empty() && live.size() == (size_t)e.pos &&
+               kv_tokens.size() >= live.size() && ncx_lcp(live, kv_tokens, live.size()) == live.size();
+    };
+    auto prune_ckpts = [&]() {
+        cks.erase(std::remove_if(cks.begin(), cks.end(), [&](const NcxCkpt& c) {
+            const size_t n = c.toks.size();
+            if (n == 0 || n > live.size() || ncx_lcp(c.toks, live, n) != n) return true;
+            return !ckpt_valid(c);
+        }), cks.end());
+    };
+    // Update the physical KV token map after a forward wrote positions [w0, w0+T).
+    auto kv_write = [&](int w0, const int* toks, int T) {
+        if (T <= 0 || w0 < 0) return;
+        const size_t w1 = (size_t)w0 + (size_t)T;
+        const size_t old_sz = kv_tokens.size();
+        bool diverged = false;
+        if ((size_t)w0 > old_sz) {
+            kv_tokens.resize((size_t)w0, -1);
+            diverged = true;
+        }
+        const size_t overlap_end = std::min(w1, kv_tokens.size());
+        for (size_t i = (size_t)w0; i < overlap_end; ++i) {
+            const int nt = toks[i - (size_t)w0];
+            if (nt < 0 || kv_tokens[i] != nt) { diverged = true; break; }
+        }
+        if (!cks.empty()) {
+            cks.erase(std::remove_if(cks.begin(), cks.end(), [&](const NcxCkpt& c) {
+                if (c.toks.size() <= (size_t)w0) return false;
+                if (diverged) return true;
+                const size_t chk_end = std::min(w1, c.toks.size());
+                for (size_t i = (size_t)w0; i < chk_end; ++i) {
+                    const int nt = toks[i - (size_t)w0];
+                    if (nt < 0 || c.toks[i] != nt) return true;
+                }
+                return false;
+            }), cks.end());
+        }
+        if (diverged || kv_tokens.size() < w1) kv_tokens.resize(w1, -1);
+        for (int j = 0; j < T; ++j) kv_tokens[(size_t)w0 + (size_t)j] = toks[j];
+    };
+    auto add_ckpt = [&](bool pin, int protect_len) {
         if (!prefix_cache || e.pos < 16 || live.size() < (size_t)e.pos) return;
-        for (auto& c : cks) if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) { c.used = ++clock; return; }
+        const int pos = e.pos;
+        for (auto& c : cks) {
+            if (c.toks.size() == (size_t)pos && ncx_lcp(c.toks, live, (size_t)pos) == (size_t)pos) {
+                c.used = ++clock;
+                if (pin) c.pinned = true;
+                return;
+            }
+        }
         if ((int)cks.size() >= max_ckpts) {
-            size_t v = 0;
-            for (size_t i = 1; i < cks.size(); ++i) if (cks[i].used < cks[v].used) v = i;
-            cks.erase(cks.begin() + (long)v);
+            size_t victim = cks.size();
+            for (size_t i = 0; i < cks.size(); ++i) {
+                if (cks[i].pinned) continue;
+                if (protect_len >= 0 && (int)cks[i].toks.size() == protect_len) continue;
+                if (victim == cks.size() || cks[i].used < cks[victim].used) victim = i;
+            }
+            if (victim == cks.size()) {
+                if (e.prof) std::fprintf(stderr, "[ncx] checkpoint at %d skipped: all %d checkpoints are pinned or protected\n", pos, max_ckpts);
+                return;
+            }
+            cks.erase(cks.begin() + (long)victim);
         }
         NcxCkpt c;
-        c.toks.assign(live.begin(), live.begin() + e.pos);
+        c.toks.assign(live.begin(), live.begin() + pos);
         ncx_ckpt_save(e, c);
         c.used = ++clock;
+        c.pinned = pin;
         cks.push_back(std::move(c));
+    };
+
+    // Copy the active conversation (running-state checkpoints, DSA K/V host history, indexer keys) into the RAM park cache.
+    // `protect` is a parked entry that must not be evicted while the caller is about to restore it.
+    auto park_active = [&](const NcxParked* protect, int protect_ck_len) -> bool {
+        if (!parking || dsa_layers.empty()) return false;
+        if (e.pos < 16 || live.empty() || live.size() != (size_t)e.pos) return false;
+        if ((int)live.size() < park_min_tokens) return false;
+        if (!live_valid()) return false;
+        for (Dsa* d : dsa_layers) {
+            if (!d->h_k || !d->h_v || !d->ikc) {
+                std::fprintf(stderr, "[ncx] conversation park: KV offload buffers are missing; skipped\n");
+                return false;
+            }
+        }
+        sync_device();
+        add_ckpt(false, protect_ck_len);  // make sure the live state has a checkpoint
+        std::vector<NcxCkpt> keep;
+        keep.reserve(cks.size());
+        for (auto& c : cks) {
+            const size_t n = c.toks.size();
+            if (n == 0 || n > live.size() || ncx_lcp(c.toks, live, n) != n) continue;
+            if (!ckpt_valid(c)) continue;
+            keep.push_back(std::move(c));
+        }
+        cks.clear();
+        const size_t L = live.size();
+        bool has_end = false;
+        for (const auto& c : keep) if (c.toks.size() == L) { has_end = true; break; }
+        if (!has_end) {
+            cks = std::move(keep);
+            return false;
+        }
+        const size_t nd = dsa_layers.size();
+        const uint64_t kv_bytes = (uint64_t)nd * 2ull * (uint64_t)L * (uint64_t)park_kv_row;
+        const uint64_t ik_bytes = (uint64_t)nd * (uint64_t)L * (uint64_t)park_idx_row;
+        const uint64_t base_bytes = kv_bytes + ik_bytes + (uint64_t)L * sizeof(int);
+        auto total_bytes = [&](const std::vector<NcxCkpt>& v, uint64_t base) {
+            for (const auto& c : v) base += ncx_ckpt_bytes(c);
+            return base;
+        };
+        std::vector<NcxCkpt> dropped;
+        auto restore_cks = [&]() {
+            for (auto& c : dropped) keep.push_back(std::move(c));
+            cks = std::move(keep);
+        };
+        uint64_t end_bytes = 0;
+        for (const auto& c : keep) if (c.toks.size() == L) { end_bytes = ncx_ckpt_bytes(c); break; }
+        if (base_bytes + end_bytes > park_budget) {
+            std::fprintf(stderr, "[ncx] conversation park: skip %zu tokens (%.1f MiB > budget %d MiB)\n",
+                         L, (double)total_bytes(keep, base_bytes) / 1048576.0, opt.park_mib);
+            restore_cks();
+            return false;
+        }
+        // Drop the least-recently-used non-end, non-protected checkpoints (unpinned first) until the image fits the budget.
+        auto is_protected = [&](const NcxCkpt& c) {
+            return protect_ck_len >= 0 && (int)c.toks.size() == protect_ck_len;
+        };
+        while (total_bytes(keep, base_bytes) > park_budget) {
+            size_t victim = keep.size();
+            for (size_t i = 0; i < keep.size(); ++i) {
+                if (keep[i].toks.size() == L || keep[i].pinned || is_protected(keep[i])) continue;
+                if (victim == keep.size() || keep[i].used < keep[victim].used) victim = i;
+            }
+            if (victim == keep.size()) {
+                for (size_t i = 0; i < keep.size(); ++i) {
+                    if (keep[i].toks.size() == L || is_protected(keep[i])) continue;
+                    if (victim == keep.size() || keep[i].used < keep[victim].used) victim = i;
+                }
+            }
+            if (victim == keep.size()) break;
+            NcxCkpt victim_cp = std::move(keep[victim]);
+            keep.erase(keep.begin() + (long)victim);
+            dropped.push_back(std::move(victim_cp));
+        }
+        const uint64_t need = total_bytes(keep, base_bytes);
+        if (need > park_budget) {
+            std::fprintf(stderr, "[ncx] conversation park: skip %zu tokens (%.1f MiB > budget %d MiB)\n",
+                         L, (double)need / 1048576.0, opt.park_mib);
+            restore_cks();
+            return false;
+        }
+        if (parked_bytes + need > park_budget) {
+            const uint64_t need_free = parked_bytes + need - park_budget;
+            uint64_t can_free = 0;
+            for (auto& p : parked)
+                if (!protect || &p != protect) can_free += p.bytes;
+            if (need_free > can_free) {
+                std::fprintf(stderr, "[ncx] conversation park: skip %zu tokens (no room in budget %d MiB)\n", L, opt.park_mib);
+                restore_cks();
+                return false;
+            }
+        }
+        while (parked_bytes + need > park_budget) {
+            auto victim = parked.end();
+            for (auto it = parked.begin(); it != parked.end(); ++it) {
+                if (protect && &*it == protect) continue;
+                if (victim == parked.end() || it->used < victim->used) victim = it;
+            }
+            if (victim == parked.end()) {
+                std::fprintf(stderr, "[ncx] conversation park: skip %zu tokens (no room in budget %d MiB)\n", L, opt.park_mib);
+                restore_cks();
+                return false;
+            }
+            parked_bytes -= victim->bytes;
+            std::fprintf(stderr, "[ncx] conversation park: evicted %zu tokens (%.1f MiB)\n",
+                         victim->toks.size(), (double)victim->bytes / 1048576.0);
+            parked.erase(victim);
+        }
+        sync_device();
+        NcxParked entry;
+        entry.toks.assign(live.begin(), live.end());
+        entry.cks = std::move(keep);
+        entry.kv.resize((size_t)kv_bytes);
+        entry.ik.resize((size_t)ik_bytes);
+        const size_t kv_L = L * park_kv_row;
+        const size_t ik_L = L * park_idx_row;
+        for (size_t j = 0; j < nd; ++j) {
+            Dsa& d = *dsa_layers[j];
+            uint8_t* dst_kv = entry.kv.data() + j * 2 * kv_L;
+            std::memcpy(dst_kv, d.h_k, kv_L);
+            std::memcpy(dst_kv + kv_L, d.h_v, kv_L);
+            CK(cudaMemcpy(entry.ik.data() + j * ik_L, d.ikc, ik_L, cudaMemcpyDeviceToHost));
+        }
+        entry.used = ++clock;
+        entry.bytes = (uint64_t)entry.toks.capacity() * sizeof(int) +
+                      (uint64_t)entry.kv.capacity() + (uint64_t)entry.ik.capacity();
+        for (const auto& c : entry.cks) entry.bytes += ncx_ckpt_bytes(c);
+        parked.push_back(std::move(entry));
+        parked_bytes += parked.back().bytes;
+        cks.clear();
+        std::fprintf(stderr, "[ncx] conversation park: parked %zu tokens (%.1f MiB, %zu checkpoints, %zu parked, %.1f of %.1f MiB)\n",
+                     L, (double)parked.back().bytes / 1048576.0, parked.back().cks.size(),
+                     parked.size(), (double)parked_bytes / 1048576.0, (double)park_budget / 1048576.0);
+        return true;
+    };
+
+    // Restore the parked conversation's checkpoint `chosen` (prefix R of its live state L) into the engine.
+    // `take`: the match is the complete live state, so the parked entry is consumed; otherwise it stays parked and the
+    // prefix's checkpoint is copied out (a borrowed branch).
+    auto restore_parked = [&](std::list<NcxParked>::iterator it, const NcxCkpt& chosen, bool take) {
+        const size_t L = it->toks.size();
+        const size_t R = chosen.toks.size();
+        const size_t nd = dsa_layers.size();
+        const size_t kv_L = L * park_kv_row;
+        const size_t ik_L = L * park_idx_row;
+        sync_device();
+        e.reset();
+        for (size_t j = 0; j < nd; ++j) {
+            Dsa& d = *dsa_layers[j];
+            const uint8_t* src = it->kv.data() + j * 2 * kv_L;
+            std::memcpy(d.h_k, src, R * park_kv_row);
+            std::memcpy(d.h_v, src + kv_L, R * park_kv_row);
+            CK(cudaMemcpy(d.ikc, it->ik.data() + j * ik_L, R * park_idx_row, cudaMemcpyHostToDevice));
+        }
+        kv_tokens.assign(chosen.toks.begin(), chosen.toks.end());
+        ncx_ckpt_restore(e, chosen);
+        live.assign(chosen.toks.begin(), chosen.toks.end());
+        cks.clear();
+        if (take) {
+            parked_bytes -= it->bytes;
+            cks = std::move(it->cks);
+            parked.erase(it);
+            for (auto& c : cks) if (c.toks.size() == R) { c.used = ++clock; break; }
+        } else {
+            NcxCkpt cp = chosen;
+            cp.used = ++clock;
+            cks.push_back(std::move(cp));
+            it->used = ++clock;
+        }
+        const double mib = (double)R * (2.0 * (double)nd * (double)park_kv_row +
+                                         (double)nd * (double)park_idx_row) / 1048576.0;
+        std::fprintf(stderr, "[ncx] conversation park: restored %zu tokens (%.1f MiB, %s)\n",
+                     R, mib, take ? "taken" : "borrowed");
+    };
+
+    auto find_active_ck = [&](const std::vector<int>& prompt) -> NcxCkpt* {
+        NcxCkpt* best = nullptr;
+        if (!prefix_cache) return best;
+        for (auto& c : cks) {
+            const size_t n = c.toks.size();
+            if (n == 0 || n >= prompt.size() || !ckpt_valid(c)) continue;
+            if (ncx_lcp(c.toks, prompt, n) < n) continue;
+            if (!best || n > best->toks.size()) best = &c;
+        }
+        return best;
+    };
+    struct NcxParkHit {
+        std::list<NcxParked>::iterator it;
+        const NcxCkpt* ck;
+        int len;
+        uint64_t used;
+    };
+    auto find_parked = [&](const std::vector<int>& prompt) -> NcxParkHit {
+        NcxParkHit hit{parked.end(), nullptr, 0, 0};
+        if (!parking) return hit;
+        for (auto it = parked.begin(); it != parked.end(); ++it) {
+            for (const auto& c : it->cks) {
+                const size_t n = c.toks.size();
+                if (n == 0 || n >= prompt.size()) continue;
+                if ((int)n < hit.len || ((int)n == hit.len && it->used <= hit.used)) continue;
+                if (ncx_lcp(c.toks, prompt, n) < n) continue;
+                hit.it = it; hit.ck = &c; hit.len = (int)n; hit.used = it->used;
+            }
+        }
+        return hit;
     };
 
     uint64_t gen_seq = 0;
@@ -222,46 +556,111 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) 
         std::mt19937_64 rng(seed);
         const uint64_t h0 = e.tier.hits, m0 = e.tier.misses, c0 = e.tier.cpu_expert_calls;
 
-        // ---- choose the checkpoint to resume from ----
+        // ---- choose the resume source: live state, an active checkpoint, or a parked conversation ----
+        const bool act_valid = live_valid();
+        int active_live_len = 0;
+        if (prefix_cache && act_valid && live.size() < ids.size() && ncx_lcp(live, ids, live.size()) == live.size())
+            active_live_len = (int)live.size();
+        NcxCkpt* active_ck = find_active_ck(ids);
+        NcxParkHit ph = find_parked(ids);
+        enum class Src { None, Live, Ckpt, Park };
+        Src pre = Src::None;
+        int pre_len = 0;
+        if (active_live_len > 0) { pre = Src::Live; pre_len = active_live_len; }
+        if (active_ck && (int)active_ck->toks.size() > pre_len) { pre = Src::Ckpt; pre_len = (int)active_ck->toks.size(); }
+        if (ph.len > pre_len) { pre = Src::Park; pre_len = ph.len; }
         int reused = 0;
-        const NcxCkpt* best = nullptr;
-        if (prefix_cache) {
-            for (auto& c : cks) {
-                const size_t pc = c.toks.size();
-                if (pc >= ids.size()) continue;
-                if (ncx_lcp(c.toks, ids, pc) < pc) continue;
-                if (!best || pc > best->toks.size()) best = &c;
-            }
-        }
-        const double t0 = now_s();
-        if (best) {
-            ncx_ckpt_restore(e, *best);
-            reused = (int)best->toks.size();
-            const_cast<NcxCkpt*>(best)->used = ++clock;
-            live.resize((size_t)reused);  // KV beyond the resume point is about to be overwritten
-            prune();
-            std::printf("RESUME %d\n", reused);
-        } else {
+        auto fresh_start = [&]() {
             e.reset();
             live.clear();
             cks.clear();
+            kv_tokens.clear();
+            reused = 0;
+        };
+        if (pre == Src::Live) {
+            reused = pre_len;
+            std::printf("RESUME %d\n", reused);
+        } else if (pre == Src::Ckpt || pre == Src::Park) {
+            const bool active_prefix_of_target =
+                pre == Src::Park && act_valid && live.size() <= ph.it->toks.size() &&
+                ncx_lcp(live, ph.it->toks, live.size()) == live.size();
+            const bool ck_fits_live = pre != Src::Ckpt || live.size() >= (size_t)pre_len;
+            const bool try_park_active = parking && act_valid && !live.empty() && !active_prefix_of_target && ck_fits_live;
+            if (try_park_active && active_ck) active_ck->used = ++clock;  // keep the chosen checkpoint out of the LRU victim choice
+            const bool parked_ok = try_park_active &&
+                park_active(pre == Src::Park ? &*ph.it : nullptr, pre == Src::Ckpt ? pre_len : -1);
+            if (parked_ok) {
+                NcxParkHit hit = find_parked(ids);
+                if (hit.len > 0) {
+                    const bool take = hit.ck->toks.size() == hit.it->toks.size();
+                    restore_parked(hit.it, *hit.ck, take);
+                    reused = hit.len;
+                    std::printf("RESUME %d\n", reused);
+                } else {
+                    fresh_start();
+                }
+            } else if (pre == Src::Park) {
+                // park_active never evicts the protected entry; the match is still valid.
+                const bool take = ph.ck->toks.size() == ph.it->toks.size();
+                restore_parked(ph.it, *ph.ck, take);
+                reused = pre_len;
+                std::printf("RESUME %d\n", reused);
+            } else {
+                NcxCkpt* ck = find_active_ck(ids);
+                if (ck) {
+                    const int len = (int)ck->toks.size();
+                    ncx_ckpt_restore(e, *ck);
+                    ck->used = ++clock;
+                    live.assign(ck->toks.begin(), ck->toks.end());
+                    prune_ckpts();
+                    reused = len;
+                    std::printf("RESUME %d\n", reused);
+                } else {
+                    fresh_start();
+                }
+            }
+        } else {
+            if (parking && act_valid && !live.empty()) park_active(nullptr, -1);
+            fresh_start();
         }
-        live.insert(live.end(), ids.begin() + reused, ids.end());
+
         // ---- prefill ----
         const int n = (int)ids.size();
+        const int split_pos = prefix_cache ? ncx_prefix_split_pos(ids.data(), n, reused) : -1;
+        const int root_at = prefix_cache && reused == 0 ? ncx_root_pos(ids, ckpt_root_min) : -1;
         int o = reused;
         bool stopped = false;
+        const double t0 = now_s();
         double last_pp = t0;
-        const int ppc = e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        int ppc = e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
         while (o < n) {
+            int next_cut = n;
+            if (ckpt_every > 0) {
+                const int grid = (o / ckpt_every + 1) * ckpt_every;
+                if (grid < next_cut) next_cut = grid;
+            }
+            if (root_at > o && root_at < next_cut) next_cut = root_at;
+            if (split_pos > o && split_pos < next_cut) next_cut = split_pos;
             int T = std::min(ppc, n - o);
-            const int to4k = 4096 - (o % 4096);
-            if (to4k < T) T = to4k;
-            if (ppc > tmax && T <= 8 && o + T < n) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
+            if (o + T > next_cut) T = next_cut - o;
+            if (ppc > tmax && T <= 8 && o + T < n) {
+                // A decode-sized chunk in the middle of a borrowed prefill would release the row arena; never cross a
+                // checkpoint cut to avoid it. If no valid non-cut 9-token chunk fits, give the borrow back and continue at tmax.
+                if (next_cut >= o + 9 && ppc >= 9) {
+                    T = std::min(n - o, 9);
+                } else {
+                    e.pp_end();
+                    ppc = tmax;
+                    if (T > tmax) T = tmax;
+                }
+            }
             e.forward(ids.data() + o, T);
+            kv_write(o, ids.data() + o, T);
+            live.insert(live.end(), ids.begin() + o, ids.begin() + o + T);
             o += T;
             if (o == n) e.logits(T - 1, 1);
-            if (o < n && o % 4096 == 0) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
+            if (o < n && ((ckpt_every > 0 && o % ckpt_every == 0) || o == root_at || o == split_pos))
+                add_ckpt(root_at > 0 && o == root_at, -1);
             const double nw = now_s();
             if (nw - last_pp > 0.25 || o == n) {
                 std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
@@ -272,14 +671,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) 
         }
         const double pp_ms = (now_s() - t0) * 1000.0;
         if (stopped) {
-            live.resize((size_t)o);
-            prune();
             std::printf("DONE 0 %d %.2f 0.00 stopped %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
                         (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0 + e.tier.cpu_expert_calls - c0));
             std::fflush(stdout);
             continue;
         }
-        add_ckpt();  // end of prompt
+        add_ckpt(false, -1);  // end of prompt
         if (max_new == 0) {
             std::printf("DONE 0 %d %.2f 0.00 length %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
                         (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0 + e.tier.cpu_expert_calls - c0));
@@ -301,15 +698,17 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts) 
             std::printf("T %d\n", next);
             std::fflush(stdout);
             ++gen_cnt;
-            if (next == 2) { finish = "stop"; break; }
+            if (next == kNcxTokEos) { finish = "stop"; break; }
             if (gen_cnt >= max_new || e.pos + 1 >= e.max_ctx) { finish = "length"; break; }
+            const int wp = e.pos;
             e.forward(&next, 1);
+            kv_write(wp, &next, 1);
             live.push_back(next);
             e.logits(0, 1);
             next = pick();
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;
-        add_ckpt();  // end of generation (covers the prompt and every token fed back)
+        add_ckpt(false, -1);  // end of generation (covers the prompt and every token fed back)
         std::printf("DONE %d %d %.2f %.2f %s %d %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, reused, (unsigned long long)(e.tier.hits - h0),
                     (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0 + e.tier.cpu_expert_calls - c0));
         std::fflush(stdout);

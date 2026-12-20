@@ -41,6 +41,7 @@
 #include <cstring>
 #include <deque>
 #include <iostream>
+#include <list>
 #include <mutex>
 #include <random>
 #include <filesystem>
@@ -1071,6 +1072,7 @@ struct Engine {
     Tier tier;
     double vram_cap_gib = 0;        // 0 = whole GPU
     double ram_gib = -1;            // pinned host budget for cold experts, <0 = auto
+    int park_mib = 0;               // serve: host RAM reserved for parked conversations (0 = off; requires KV offload)
     float* d_xh = nullptr;          // [8, 12288] activation scratch for the int8 GEMV
     bf16* d_wscratch = nullptr;     // dequant scratch for M > 8
     size_t wscratch_elems = 0;
@@ -2002,7 +2004,10 @@ uint64_t Engine::kv_offload_host_total_bytes() const {
 // In auto mode MemAvailable already reflects pinned pages after allocation, so we never re-query it or subtract twice.
 double Engine::expert_ram_budget_gib() const {
     double b = host_ram_budget_base_gib();
-    if (kvoff.on) b = std::max(0.0, b - (double)kv_offload_host_total_bytes() / kGiB);
+    if (kvoff.on) {
+        b = std::max(0.0, b - (double)kv_offload_host_total_bytes() / kGiB
+                            - (double)std::max(park_mib, 0) * (double)(1ull << 20) / kGiB);
+    }
     return b;
 }
 
@@ -2449,11 +2454,12 @@ bool Engine::build_mem_estimate(bool kv_is_elastic, bool pp_supported, MemEstima
                          16ull * 128ull * 4ull + h_ycpu_m + h_cpidx_m;
     if (kvoff.on) {
         const uint64_t host_total = kv_offload_host_total_bytes_for(ndsa, max_ctx, Tmax, kv_work.rows, kv_type);
+        const uint64_t park_bytes = (uint64_t)std::max(park_mib, 0) << 20;
         const double base_budget = host_ram_budget_base_gib();
-        if ((double)host_total / kGiB > base_budget + 1e-9) {
+        if ((double)(host_total + park_bytes) / kGiB > base_budget + 1e-9) {
             char eb[256];
-            std::snprintf(eb, sizeof eb, "RAM budget %.3f GiB is smaller than the KV offload host footprint %.3f GiB",
-                          base_budget, (double)host_total / kGiB);
+            std::snprintf(eb, sizeof eb, "RAM budget %.3f GiB is smaller than the KV offload + park host footprint %.3f GiB",
+                          base_budget, (double)(host_total + park_bytes) / kGiB);
             e.error = eb;
             return false;
         }
@@ -3004,11 +3010,11 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         const uint64_t map_b = kv_offload_host_pageable_bytes_for(max_ctx);
         std::fprintf(stderr,
                      "[ncx] KV offload: %d DSA layers, recent cache %d tok/layer (%.2f MiB), gather work %.2f MiB (Ucap %d rows, %s), KV GPU %.2f MiB; "
-                     "host history %.2f GiB, pinned staging %.2f MiB, pos map %.2f MiB; host RAM budget %.2f GiB, expert pin budget %.2f GiB\n",
+                     "host history %.2f GiB, pinned staging %.2f MiB, pos map %.2f MiB; host RAM budget %.2f GiB, expert pin budget %.2f GiB, park budget %d MiB\n",
                      ndsa, kvoff.cache_tokens, cache_b / 1048576.0, work_b / 1048576.0,
                      kv_work.rows, kv_work.in_arena ? "shared arena" : "dedicated", (cache_b + work_b) / 1048576.0,
                      hist_b / 1073741824.0, stage_b / 1048576.0, map_b / 1048576.0,
-                     host_ram_budget_base_gib(), expert_ram_budget_gib());
+                     host_ram_budget_base_gib(), expert_ram_budget_gib(), std::max(park_mib, 0));
     }
     return true;
 }
@@ -5539,6 +5545,8 @@ int main(int argc, char** argv) {
         cudaSetDeviceFlags(fl);
     }
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
+    int ckpt_every_arg = 4096, ckpt_root_min_arg = 2048;
+    int park_mib_arg = 2048, park_min_tokens_arg = 1024;
     // strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
     if (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v") {
 #if defined(STRATA_USE_HIP)
@@ -5585,6 +5593,15 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-experts") cpu_experts_arg = std::atoi(nx().c_str());
         else if (a == "--prefix-cache") prefix_cache_arg = std::atoi(nx().c_str());
         else if (a == "--max-ckpts") max_ckpts_arg = std::max(1, std::atoi(nx().c_str()));
+        else if (a == "--ckpt-every" || a == "--ckpt-root-min" || a == "--park-mib" || a == "--park-min-tokens") {
+            int* dst = a == "--ckpt-every" ? &ckpt_every_arg
+                     : a == "--ckpt-root-min" ? &ckpt_root_min_arg
+                     : a == "--park-mib" ? &park_mib_arg : &park_min_tokens_arg;
+            if (!ncx_parse_nonnegative_int(nx(), *dst)) {
+                std::fprintf(stderr, "ncx: %s must be a non-negative integer\n", a.c_str());
+                return 2;
+            }
+        }
         else if (a == "--taps") taps = nx();
         else if (a == "--max-prompts") max_prompts = std::atoi(nx().c_str());
         else if (a == "--first-prompt") first = std::atoi(nx().c_str());
@@ -5663,6 +5680,7 @@ int main(int argc, char** argv) {
         pe.want_tkbench = (taps == "tkbench");
         pe.ram_gib = ram_gib_arg;
         pe.vram_cap_gib = vram_cap;
+        pe.park_mib = prefix_cache_arg != 0 ? std::max(park_mib_arg, 0) : 0;
         if (!pe.resolve_kv_offload(err)) { std::fprintf(stderr, "ncx: %s\n", err.c_str()); return 2; }
         if (!pe.pack.open(model, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         Engine::Plan p;
@@ -5722,12 +5740,21 @@ int main(int argc, char** argv) {
     e.peer_share0 = peer_share0_arg;
     e.vram_cap1_gib = vram_cap1;
     e.ram_gib = ram_gib_arg;
+    e.park_mib = cmd == "serve" && prefix_cache_arg != 0 ? std::max(park_mib_arg, 0) : 0;
     e.want_golden = (cmd == "golden");
     e.want_tkbench = (cmd == "tkbench");
     e.kv_stats_requested = (cmd == "bench");
     if (!e.load(model, ctx, tmax)) return 1;
-    if (cmd == "serve")
-        return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg);
+    if (cmd == "serve") {
+        NcxServeOpts sopts;
+        sopts.prefix_cache = prefix_cache_arg != 0;
+        sopts.max_ckpts = max_ckpts_arg;
+        sopts.ckpt_every = ckpt_every_arg;
+        sopts.ckpt_root_min = ckpt_root_min_arg;
+        sopts.park_mib = park_mib_arg;
+        sopts.park_min_tokens = park_min_tokens_arg;
+        return run_serve_ncx(e, tmax, sopts);
+    }
     if (cmd == "tkbench") return cmd_tkbench(e);
     if (cmd == "kbench") {
         const int Tk = std::max(1, gen ? gen : 1);

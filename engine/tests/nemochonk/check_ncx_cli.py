@@ -30,6 +30,11 @@ for value in ("0", "1", "2", "nan"):
 
 reject(["plan", "--gpu-actual", "--gpu-total-gib", "5"], 2, "--gpu-actual and --gpu-total-gib are mutually exclusive")
 
+for flag in ("--ckpt-every", "--ckpt-root-min", "--park-mib", "--park-min-tokens"):
+    for value in ("-1", "abc", "1x", "", "2147483648"):
+        reject(["plan", flag, value], 2, f"{flag} must be a non-negative integer")
+    reject(["plan", flag], 2, f"{flag} must be a non-negative integer")
+
 # KV offload configuration is validated before the model file is opened.
 reject(["plan", "--model", "/nonexistent/pack.strata", "--ctx", "8192"], 2,
        "NCX_KV_OFFLOAD=1 and NCX_ELASTIC_KV=1 are incompatible",

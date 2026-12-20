@@ -95,7 +95,7 @@ The device planner initializes the CUDA runtime, streams/events, cuBLAS and its 
 
 ```sh
 ncx plan    --model PACK --ctx N --tmax N [--gpu-total-gib G | --gpu-actual] [--vram-gib G] [--vram-reserve-mib M] [--taps golden|tkbench]
-ncx serve   --model PACK --ctx N --tmax N [--prefix-cache 0|1] [--max-ckpts N]
+ncx serve   --model PACK --ctx N --tmax N [--prefix-cache 0|1] [--max-ckpts N] [--ckpt-every N] [--ckpt-root-min N] [--park-mib N] [--park-min-tokens N]
 ncx s5check --model PACK
 ncx codeccheck
 ncx run     --model PACK --ids 1,2,3 [--gen N]
