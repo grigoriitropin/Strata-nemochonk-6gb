@@ -87,13 +87,25 @@ inline __m512 mx_blk(const uint8_t* wp, const float* xp, __m512 lut) {
     return _mm512_fmadd_ps(wl, _mm512_load_ps(xp), _mm512_mul_ps(wh, _mm512_load_ps(xp + 16)));
 }
 
-inline float row_mx(const Tables& T, const uint8_t* w, const uint8_t* sc, int K, const float* xp) {
+inline float row_mx_dense(const Tables& T, const uint8_t* w, const uint8_t* sc, int nb, const float* xp) {
     const __m512 lut = _mm512_setr_ps(0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f);
     __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
-    const int nb = K >> 5;
     for (int b = 0; b < nb; b += 2) {
         acc0 = _mm512_fmadd_ps(mx_blk(w + 16 * b, xp + 32 * b, lut), _mm512_set1_ps(T.mx_one[sc[b]]), acc0);
         acc1 = _mm512_fmadd_ps(mx_blk(w + 16 * (b + 1), xp + 32 * (b + 1), lut), _mm512_set1_ps(T.mx_one[sc[b + 1]]), acc1);
+    }
+    return _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+}
+
+inline float row_mx_sp(const Tables& T, const uint8_t* w, const uint8_t* sc, int nb, const float* xp, const uint8_t* nz) {
+    const __m512 lut = _mm512_setr_ps(0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f);
+    __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+    for (int b = 0; b < nb; ++b) {
+        if (!nz[b]) continue;
+        const __m512 d = mx_blk(w + 16 * b, xp + 32 * b, lut);
+        const __m512 s = _mm512_set1_ps(T.mx_one[sc[b]]);
+        if (b & 1) acc1 = _mm512_fmadd_ps(d, s, acc1);
+        else acc0 = _mm512_fmadd_ps(d, s, acc0);
     }
     return _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
 }
@@ -104,19 +116,31 @@ void rows_dot_avx512(const Tables& T, int code, const uint8_t* base, int rows, i
                      float* out) {
     if (code == DC_MX && (K & 63) == 0 && K <= 8192) {
         // even/odd de-interleave of x per 32-block: xp[32b + i] = x[32b + 2i], xp[32b + 16 + i] = x[32b + 2i + 1]
+        // + zero-block mask for ReLU^2 sparsity in unrotated W2
         alignas(64) float xp[8192];
+        uint8_t nz[256];
         const __m512i ie = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
         const __m512i io = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
-        for (int b = 0; b < K; b += 32) {
-            const __m512 a = _mm512_loadu_ps(x + b), c = _mm512_loadu_ps(x + b + 16);
-            _mm512_store_ps(xp + b, _mm512_permutex2var_ps(a, ie, c));
-            _mm512_store_ps(xp + b + 16, _mm512_permutex2var_ps(a, io, c));
+        const __m512 z = _mm512_setzero_ps();
+        const int nb = K >> 5;
+        int zero_blocks = 0;
+        for (int b = 0; b < nb; ++b) {
+            const __m512 a = _mm512_loadu_ps(x + 32 * b), c = _mm512_loadu_ps(x + 32 * b + 16);
+            // _CMP_NEQ_UQ keeps NaN inputs on the dense compute path instead of treating them as zero.
+            const __mmask16 m = (__mmask16)(_mm512_cmp_ps_mask(a, z, _CMP_NEQ_UQ) | _mm512_cmp_ps_mask(c, z, _CMP_NEQ_UQ));
+            nz[b] = m ? 1u : 0u;
+            zero_blocks += m ? 0 : 1;
+            _mm512_store_ps(xp + 32 * b, _mm512_permutex2var_ps(a, ie, c));
+            _mm512_store_ps(xp + 32 * b + 16, _mm512_permutex2var_ps(a, io, c));
         }
+        // Sparse skip only pays when a meaningful share of the 32-element blocks is all zero.
+        const bool use_sparse = zero_blocks * 4 >= nb;
         const size_t rb = (size_t)(K >> 1), sb = (size_t)(K >> 5);
         const uint8_t* scb = base + (size_t)rows * rb;
         for (int i = 0; i < nrows; ++i) {
             const int r = r0 + i;
-            out[i] = row_mx(T, base + (size_t)r * rb, scb + (size_t)r * sb, K, xp);
+            out[i] = use_sparse ? row_mx_sp(T, base + (size_t)r * rb, scb + (size_t)r * sb, nb, xp, nz)
+                                : row_mx_dense(T, base + (size_t)r * rb, scb + (size_t)r * sb, nb, xp);
         }
         return;
     }

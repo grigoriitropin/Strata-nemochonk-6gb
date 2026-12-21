@@ -253,7 +253,7 @@ class TokenizerAndChatTests(unittest.TestCase):
         self.assertNotIn(self.tok.ids["[TOOL_CALLS]"], ids)
         self.assertNotIn(self.tok.ids["[ARGS]"], ids)
 
-    def test_multiple_system_and_developer_messages_survive_and_late_ones_stay_in_place(self) -> None:
+    def test_system_and_developer_follow_upstream_late_to_user_policy(self) -> None:
         template_path = Path(self.tmp.name) / "native-system.jinja"
         template_path.write_text(NATIVE_SYSTEM_TEMPLATE, encoding="utf-8")
         renderer = ChatRenderer(template_path, list(self.tok.special_tokens))
@@ -265,17 +265,16 @@ class TokenizerAndChatTests(unittest.TestCase):
             {"role": "developer", "content": "late"},
             {"role": "user", "content": "U2"},
         ])
-        self.assertEqual(messages[0], {"role": "system", "content": "S1\n\nD1\n\nS2"})
-        self.assertEqual([m["role"] for m in messages], ["system", "user", "user", "user"])
-        self.assertEqual(messages[2], {"role": "user", "content": "late"})
+        # Only the first system message keeps the system slot; later system/developer turns
+        # become user turns in place, matching upstream NemoChonk serve.
+        self.assertEqual(messages[0], {"role": "system", "content": "S1"})
+        self.assertEqual([m["role"] for m in messages], ["system", "user", "user", "user", "user", "user"])
+        self.assertEqual([m["content"] for m in messages[1:]], ["D1", "S2", "U", "late", "U2"])
         text = renderer.render(messages, effort="high")
-        for part in ("S1", "D1", "S2", "late", "U", "U2"):
-            self.assertIn(part, text)
-        self.assertLess(text.index("S1"), text.index("D1"))
-        self.assertLess(text.index("D1"), text.index("S2"))
-        self.assertLess(text.index("S2"), text.index("U"))
-        self.assertLess(text.index("U"), text.index("late"))
-        self.assertLess(text.index("late"), text.index("U2"))
+        self.assertEqual(
+            text,
+            "<s>[SYSTEM_PROMPT]S1[/SYSTEM_PROMPT][INST]D1\n\nS2\n\nU\n\nlate\n\nU2[/INST]",
+        )
         # A late system/developer message must not rewrite the initial system prefix.
         base = renderer.render(normalize_openai_messages([
             {"role": "system", "content": "S1"},
@@ -466,18 +465,39 @@ class OutputParserTests(unittest.TestCase):
         self.assertIn("[TOOL_CALLS]foo[ARGS]", events[0][1])
         self.assertIn(("tool_call", "bar", "{}"), events)
 
-    def test_malformed_call_with_unclosed_quote_does_not_swallow_later_calls(self) -> None:
-        text = (
-            '[TOOL_CALLS]vehir_shell[ARGS]{"request[ARGS]{"tool": "render-unified-package-source-content", '
-            '"package": "publish-generation-configuration-through-content-store", "route": "1.header"}}'
-            '[TOOL_CALLS]vehir_shell[ARGS]{"request": {"tool": "render-unified-package-source-content", '
-            '"package": "unified-content-addressed-storage-backend", "route": "header"}}'
-            '[TOOL_CALLS]vehir_shell[ARGS]{"request": {"tool": "render-unified-package-source-content", '
-            '"package": "unified-storage-admit-object-payload", "route": "header"}}'
-            '[TOOL_CALLS]vehir_shell[ARGS]{"request": {"tool": "render-unified-package-source-content", '
-            '"package": "materialize-runtime-object-through-unified-content-store", "route": "0.header"}}'
-        )
-        events = self.parse(text)
+    def test_malformed_call_with_unclosed_quote_recovers_on_genuine_special_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tok = Tokenizer(make_tokenizer(Path(tmp_s) / "tok"))
+            pieces = [
+                ("[TOOL_CALLS]", True), ("vehir_shell", False), ("[ARGS]", True),
+                ('{"request[ARGS]{"tool": "render-unified-package-source-content", '
+                 '"package": "publish-generation-configuration-through-content-store", '
+                 '"route": "1.header"}}', False),
+                ("[TOOL_CALLS]", True), ("vehir_shell", False), ("[ARGS]", True),
+                ('{"request": {"tool": "render-unified-package-source-content", '
+                 '"package": "unified-content-addressed-storage-backend", "route": "header"}}', False),
+                ("[TOOL_CALLS]", True), ("vehir_shell", False), ("[ARGS]", True),
+                ('{"request": {"tool": "render-unified-package-source-content", '
+                 '"package": "unified-storage-admit-object-payload", "route": "header"}}', False),
+                ("[TOOL_CALLS]", True), ("vehir_shell", False), ("[ARGS]", True),
+                ('{"request": {"tool": "render-unified-package-source-content", '
+                 '"package": "materialize-runtime-object-through-unified-content-store", '
+                 '"route": "0.header"}}', False),
+            ]
+            parser = OutputParser()
+            detok = tok.detokenizer()
+            events = []
+            for text, special in pieces:
+                ids = [tok.ids[text]] if special else tok.encode(text, parse_special=False)
+                for tid in ids:
+                    piece = detok.feed(tid)
+                    if piece:
+                        events.extend(parser.feed(piece, special=tok.special_token_text(tid)))
+            tail = detok.finish()
+            if tail:
+                events.extend(parser.feed(tail))
+            events.extend(parser.finish())
+        events = merge_events(events)
         self.assertEqual(events[0][0], "content")
         self.assertIn('[TOOL_CALLS]vehir_shell[ARGS]{"request[ARGS]', events[0][1])
         calls = [e for e in events if e[0] == "tool_call"]
@@ -486,7 +506,6 @@ class OutputParserTests(unittest.TestCase):
         self.assertIn("unified-content-addressed-storage-backend", calls[0][2])
         self.assertIn("unified-storage-admit-object-payload", calls[1][2])
         self.assertIn("materialize-runtime-object-through-unified-content-store", calls[2][2])
-        self.assertEqual(self.parse(text, by_char=True), events)
 
     def test_declared_only_keeps_undeclared_and_unconfigured_calls_as_text(self) -> None:
         call = '[TOOL_CALLS]calc[ARGS]{"x":1}'
@@ -511,15 +530,13 @@ class OutputParserTests(unittest.TestCase):
         self.assertEqual(events[1], ("tool_call", "calc", '{"x": 2}'))
         self.assertEqual(events[2][0], "content")
         self.assertIn("[TOOL_CALLS]other[ARGS]", events[2][1])
-        # The malformed-quote resync still works with declared_only.
+        # An unclosed quote leaves the whole tail as text, as upstream does.
         broken = (
             '[TOOL_CALLS]calc[ARGS]{"request[ARGS]{"x": 1}}'
             '[TOOL_CALLS]calc[ARGS]{"x": 2}'
         )
         events = merge_events(OutputParser(tools=["calc"], declared_only=True).feed(broken, final=True))
-        self.assertEqual(events[0][0], "content")
-        self.assertIn('{"request[ARGS]', events[0][1])
-        self.assertEqual(events[1], ("tool_call", "calc", '{"x": 2}'))
+        self.assertEqual(events, [("content", broken)])
 
     def test_stop_filter_holds_partial_match(self) -> None:
         sf = StopFilter(["STOP", "END"])
@@ -724,7 +741,8 @@ def free_port() -> int:
 
 class FakeServerHarness:
     def __init__(self, tmp: Path, tokens: list[int], *, env: dict[str, str] | None = None,
-                 ctx: int = 4096, script: str = FAKE_ENGINE):
+                 ctx: int = 4096, script: str = FAKE_ENGINE,
+                 extra_args: list[str] | None = None):
         self.tmp = tmp
         self.model = tmp / "Test-NemoChonk.strata"
         self.model.write_bytes(b"")
@@ -749,6 +767,7 @@ class FakeServerHarness:
                 "--host", "127.0.0.1",
                 "--port", str(self.port),
                 "--ready-timeout", "15",
+                *(extra_args or []),
             ],
             cwd=ROOT,
             env=child_env,
@@ -1105,6 +1124,31 @@ class HttpServerTests(unittest.TestCase):
         self.assertEqual(status, 200, body)
         self.assertEqual(body["choices"][0]["message"]["content"], "")
         self.assertEqual(body["choices"][0]["finish_reason"], "stop")
+
+    def test_raw_output_dump_before_parsing(self) -> None:
+        probe_dir = make_tokenizer(self.tmp / "probe-tokenizer")
+        probe = Tokenizer(probe_dir)
+        raw_call = '[TOOL_CALLS]calc[ARGS]{"x": "broken'
+        tokens = probe.encode(raw_call, parse_special=True)
+        raw_dir = self.tmp / "raw" / "nested"
+        harness = FakeServerHarness(
+            self.tmp, tokens, extra_args=["--raw-output-dir", str(raw_dir)]
+        )
+        self.addCleanup(harness.close)
+        harness.wait_ready()
+        status, body = harness.chat({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "calc", "parameters": {"type": "object"}}}],
+        })
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["choices"][0]["message"]["content"], raw_call)
+        files = list(raw_dir.glob("chatcmpl-*.json"))
+        self.assertEqual(len(files), 1)
+        payload = json.loads(files[0].read_text(encoding="utf-8"))
+        self.assertEqual(payload["raw_token_ids"], tokens)
+        self.assertEqual(payload["raw_text"], probe.decode(tokens))
+        self.assertEqual(payload["finish_reason"], "stop")
+        self.assertNotIn("error", payload)
 
     def test_streaming_chunks_usage_and_tool_calls(self) -> None:
         harness, tok = self.make_harness([])

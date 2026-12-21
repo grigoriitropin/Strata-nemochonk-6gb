@@ -8,6 +8,7 @@ when whole tags / calls are known, so a partial marker is never emitted.
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 
@@ -23,6 +24,22 @@ MAX_GAP_CHARS = 64
 _NAME_STOPS = (ARGS, CALLS, THINK, THINK_END)
 _ARRAY_OPEN = re.compile(r"\[\s*\{")
 _ARRAY_WAIT = re.compile(r"\[\s+")
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError(f"non-standard JSON constant {value}")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {text}")
+    return value
+
+
+def _strict_json_loads(text: str) -> Any:
+    """RFC 8259 JSON only: reject NaN/Infinity and overflowing numbers."""
+    return json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float)
 
 
 def _partial_at(buf: str, tags: tuple[str, ...]) -> int:
@@ -100,6 +117,8 @@ class OutputParser:
         self.calls = 0
         self.max_args_chars = max_args_chars
         self._call_text = ""
+        self._stream_pos = 0
+        self._genuine_calls: list[int] = []
         self.declared_only = bool(declared_only)
         self.schemas: set[str] = set()
         for tool in tools or ():
@@ -122,8 +141,19 @@ class OutputParser:
     def in_think(self) -> bool:
         return self.state == "think"
 
-    def feed(self, text: str = "", final: bool = False) -> list[tuple]:
-        self.buf += text
+    def feed(self, text: str = "", final: bool = False, special: str | None = None) -> list[tuple]:
+        """Consume text.  `special` names the tokenizer special literal contained in this feed
+        chunk (None for ordinary byte-decoded text), so damaged-call recovery can tell a real
+        `[TOOL_CALLS]` control token from the same characters written as plain text in JSON."""
+        if text:
+            text_start = self._stream_pos
+            self._stream_pos += len(text)
+            if special == CALLS:
+                at = text.find(CALLS)
+                while at >= 0:
+                    self._genuine_calls.append(text_start + at)
+                    at = text.find(CALLS, at + len(CALLS))
+            self.buf += text
         out: list[tuple] = []
         while self._step(out, final):
             pass
@@ -133,6 +163,38 @@ class OutputParser:
 
     def finish(self) -> list[tuple]:
         return self.feed("", final=True)
+
+    def _next_genuine_call(self) -> int:
+        """Offset in `self.buf` of the next genuine special [TOOL_CALLS] token, or -1."""
+        if not self.buf or not self._genuine_calls:
+            return -1
+        buf_start = self._stream_pos - len(self.buf)
+        while self._genuine_calls and self._genuine_calls[0] < buf_start:
+            self._genuine_calls.pop(0)
+        for pos in self._genuine_calls:
+            if pos >= self._stream_pos:
+                break
+            rel = pos - buf_start
+            if rel >= 0 and pos + len(CALLS) <= self._stream_pos and self.buf.startswith(CALLS, rel):
+                return rel
+        return -1
+
+    def _abort_unclosed_args(self, out: list[tuple]) -> bool:
+        """Return a damaged call as text; resync on the next genuine special [TOOL_CALLS].
+
+        A plain-text literal `[TOOL_CALLS]` inside the broken JSON string is not a boundary.
+        Only tokenizer special tokens recorded by `feed(..., special=CALLS)` restart a call.
+        """
+        rel = self._next_genuine_call()
+        if rel > 0:
+            self._call_text += self.buf[:rel]
+            self.buf = self.buf[rel:]
+            self._abort(out)
+            return True
+        self._call_text += self.buf
+        self.buf = ""
+        self._abort(out)
+        return False
 
     @staticmethod
     def _hold_or_pass(buf_holder: "OutputParser", tags: tuple[str, ...], kind: str,
@@ -260,40 +322,21 @@ class OutputParser:
                     self._emit(out, "{}", consumed)
                     return True
                 return False
-            if len(self.buf) > self.max_args_chars:
-                return self._abort_unclosed_args(out)
-            if final:
+            if len(self.buf) > self.max_args_chars or final:
                 return self._abort_unclosed_args(out)
             return False
         raw_full, self.buf = self.buf[:end], self.buf[end:]
         raw = raw_full.strip()
         try:
-            obj = json.loads(raw)
+            obj = _strict_json_loads(raw)
         except ValueError:
             obj = None
         if not isinstance(obj, dict):
             self._call_text += raw
             self._abort(out)
             return True
-        self._emit(out, json.dumps(obj, ensure_ascii=False), raw_full)
+        self._emit(out, json.dumps(obj, ensure_ascii=False, allow_nan=False), raw_full)
         return True
-
-    def _abort_unclosed_args(self, out: list[tuple]) -> bool:
-        """Emit a malformed call as text; at end of stream, resync on a following call.
-
-        A broken quote in the first call's JSON otherwise makes a quote-aware scan
-        treat every later [TOOL_CALLS] block as string content until the reply ends.
-        """
-        pos = self.buf.find(CALLS)
-        if pos >= 0:
-            self._call_text += self.buf[:pos]
-            self.buf = self.buf[pos:]
-            self._abort(out)
-            return True
-        self._call_text += self.buf
-        self.buf = ""
-        self._abort(out)
-        return False
 
     def _emit(self, out: list[tuple], args_json: str, raw_text: str = "") -> None:
         name = self.name.strip()
@@ -320,7 +363,7 @@ class OutputParser:
             return False
         raw, self.buf = self.buf[:end].strip(), self.buf[end:]
         try:
-            items = json.loads(raw)
+            items = _strict_json_loads(raw)
         except ValueError:
             items = None
         valid = (
@@ -343,7 +386,7 @@ class OutputParser:
             args = raw_args
             if isinstance(args, str):
                 try:
-                    args = json.loads(args)
+                    args = _strict_json_loads(args)
                 except ValueError:
                     args = None
             if (
@@ -356,7 +399,7 @@ class OutputParser:
                 shown = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
                 out.append(("content", CALLS + item["name"] + ARGS + shown))
                 continue
-            out.append(("tool_call", name, json.dumps(args, ensure_ascii=False)))
+            out.append(("tool_call", name, json.dumps(args, ensure_ascii=False, allow_nan=False)))
             self.calls += 1
         self.state, self.name, self._call_text = "text", "", ""
         return True

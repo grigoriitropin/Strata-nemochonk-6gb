@@ -4792,11 +4792,11 @@ __global__ void k_argmax_f32_p1(const float* __restrict__ logits, int V,
     int gid = blockIdx.x * blockDim.x + tid;
     int stride = gridDim.x * blockDim.x;
 
-    float bv = -FLT_MAX;
+    float bv = __uint_as_float(0xFF800000u);  // -inf: no finite logit seen yet
     int32_t bi = 0;
     for (int i = gid; i < V; i += stride) {
         float v = logits[i];
-        if (v > bv) { bv = v; bi = i; }
+        if (nc_f32_isfinite_bits(v) && v > bv) { bv = v; bi = i; }
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -4808,7 +4808,7 @@ __global__ void k_argmax_f32_p1(const float* __restrict__ logits, int V,
     if (lane == 0) { s_val[wid] = bv; s_idx[wid] = bi; }
     __syncthreads();
     if (wid == 0) {
-        float wv = (lane < 8) ? s_val[lane] : -FLT_MAX;
+        float wv = (lane < 8) ? s_val[lane] : __uint_as_float(0xFF800000u);
         int32_t wi = (lane < 8) ? s_idx[lane] : 0;
         #pragma unroll
         for (int off = 4; off > 0; off >>= 1) {
@@ -4823,7 +4823,7 @@ __global__ void k_argmax_f32_p1(const float* __restrict__ logits, int V,
 __global__ void k_argmax_f32_p2(const float* __restrict__ blk_val, const int32_t* __restrict__ blk_idx,
                                 int n, int32_t* __restrict__ out_id, float* __restrict__ out_val) {
     int tid = threadIdx.x;
-    float bv = (tid < n) ? blk_val[tid] : -FLT_MAX;
+    float bv = (tid < n) ? blk_val[tid] : __uint_as_float(0xFF800000u);
     int32_t bi = (tid < n) ? blk_idx[tid] : 0;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {

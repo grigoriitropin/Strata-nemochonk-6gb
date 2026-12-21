@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -23,14 +25,11 @@ EFFORT_MAP = {
     "off": None,
     "false": None,
     "disabled": None,
-    "no": None,
     "minimal": "low",
     "low": "low",
     "medium": "high",
     "med": "high",
     "high": "high",
-    "on": "high",
-    "true": "high",
     "xhigh": "max",
     "max": "max",
     "maximum": "max",
@@ -42,48 +41,72 @@ class ChatError(ValueError):
     """The chat request cannot be converted or rendered by the model's template."""
 
 
+def _apply_effort_value(state: dict[str, str | bool], value: Any) -> None:
+    if value is None or value == "":
+        return
+    if value is False:
+        state.clear()
+        state["enable_thinking"] = False
+        return
+    key = str(value).strip().lower()
+    if key not in EFFORT_MAP:
+        raise ChatError(f"unknown reasoning effort {value!r}: use none, low, high or max")
+    state["reasoning_effort"] = EFFORT_MAP[key] or "none"
+
+
 def reasoning_effort(req: dict[str, Any], default: str = "high") -> str | None:
-    """Map OpenAI reasoning_effort / chat_template_kwargs to low | high | max | None."""
-    kwargs = req.get("chat_template_kwargs")
-    if kwargs is None:
-        kwargs = {}
+    """Map the request's effort fields the same way the upstream NemoChonk server does.
+
+    `reasoning_effort: false` and falsy `chat_template_kwargs.enable_thinking` disable thinking.
+    An absent effort uses `default` (high unless the server config says otherwise).
+    """
+    kwargs = req.get("chat_template_kwargs") or {}
     if not isinstance(kwargs, dict):
         raise ChatError("chat_template_kwargs must be an object")
-    enabled = kwargs.get("enable_thinking")
-    if enabled is not None and not isinstance(enabled, bool):
-        raise ChatError("chat_template_kwargs.enable_thinking must be a boolean")
-    if enabled is False:
+    state: dict[str, str | bool] = {}
+    reasoning = req.get("reasoning")
+    reasoning = reasoning if isinstance(reasoning, dict) else {}
+    given = req.get("reasoning_effort")
+    source = given if given is not None and given != "" else reasoning.get("effort")
+    _apply_effort_value(state, source)
+    for key, value in kwargs.items():
+        if key == "enable_thinking" and not value:
+            state = {"enable_thinking": False}
+        elif key in ("reasoning_effort", "thinking_mode") and "enable_thinking" not in state:
+            _apply_effort_value(state, value)
+    if kwargs.get("enable_thinking") is False:
+        state = {"enable_thinking": False}
+    if state.get("enable_thinking") is False:
         return None
-    word: Any = None
     for key in ("reasoning_effort", "thinking_mode"):
-        value = kwargs.get(key)
-        if value is not None and value != "":
-            word = value
-            break
-    if word is None:
-        reasoning = req.get("reasoning")
-        if reasoning is not None:
-            if not isinstance(reasoning, dict):
-                raise ChatError("reasoning must be an object")
-            effort = reasoning.get("effort")
-            if effort is not None and effort != "":
-                word = effort
-    if word is None:
-        effort = req.get("reasoning_effort")
-        if effort is not None and effort != "":
-            word = effort
-    if word is None:
-        return default
-    if not isinstance(word, str):
-        raise ChatError("reasoning_effort must be a string")
-    key = word.strip().lower()
-    if key not in EFFORT_MAP:
-        raise ChatError("reasoning_effort must be one of none, low, medium, high, max")
-    return EFFORT_MAP[key]
+        value = state.get(key)
+        if value is None or value == "":
+            continue
+        return None if value == "none" else str(value)
+    if default is None:
+        return None
+    key = str(default).strip().lower()
+    return EFFORT_MAP[key] if key in EFFORT_MAP else "high"
+
+
+class _CanonicalArguments(str):
+    """History arguments already decoded once and serialized by normalize_openai_messages."""
+
+
+def arguments_json(value: Any) -> str:
+    """Serialize an already-decoded history arguments value once (strict RFC 8259)."""
+    try:
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ChatError(f"tool call arguments cannot be serialized as JSON: {exc}") from exc
 
 
 def canonical_arguments(arguments: Any) -> str:
-    """Tool-call arguments in the canonical string form stored in history."""
+    """Tool-call arguments in the canonical string form stored in history.
+
+    Used by the template renderer directly on raw messages: a JSON string is decoded once
+    (a JSON string value such as `"42"` stays a string), None/empty is `{}`.
+    """
     if arguments is None or arguments == "":
         return "{}"
     if isinstance(arguments, str):
@@ -91,10 +114,198 @@ def canonical_arguments(arguments: Any) -> str:
             arguments = json.loads(arguments)
         except ValueError:
             pass
-    try:
-        return json.dumps(arguments, ensure_ascii=False)
-    except (TypeError, ValueError) as exc:
-        raise ChatError(f"tool call arguments cannot be serialized as JSON: {exc}") from exc
+    return arguments_json(arguments)
+
+
+LENIENT_MAX = 1 << 20
+
+
+class _Lenient:
+    """JSON reader for truncated history arguments and common model slips (upstream-compatible)."""
+
+    _WORDS = {"true": True, "false": False, "null": None, "True": True, "False": False, "None": None}
+    _ESC = {'"': '"', "'": "'", "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+    _TOKEN = re.compile(r"[^\s,\]}:]+")
+
+    def __init__(self, text: str):
+        self.s, self.i = text, 0
+        self.cut_ok = False
+        self.cut = False
+
+    def peek(self) -> str:
+        s, n = self.s, len(self.s)
+        while self.i < n and s[self.i] in " \t\r\n":
+            self.i += 1
+        return s[self.i:self.i + 1]
+
+    def string(self) -> str:
+        s, q = self.s, self.s[self.i]
+        self.i += 1
+        out = []
+        while self.i < len(s):
+            c = s[self.i]
+            if c == q:
+                self.i += 1
+                return "".join(out)
+            if c == "\\":
+                self.i += 1
+                e = s[self.i:self.i + 1]
+                if self.cut_ok and (not e or (
+                    e == "u" and len(s) - self.i - 1 < 4 and re.fullmatch(r"[0-9a-fA-F]*", s[self.i + 1:])
+                )):
+                    self.i = len(s)
+                    self.cut = True
+                    return "".join(out)
+                if e == "u" and re.fullmatch(r"[0-9a-fA-F]{4}", s[self.i + 1:self.i + 5]):
+                    out.append(chr(int(s[self.i + 1:self.i + 5], 16)))
+                    self.i += 5
+                    continue
+                if e not in self._ESC:
+                    raise ValueError("bad escape")
+                out.append(self._ESC[e])
+            else:
+                out.append(c)
+            self.i += 1
+        if self.cut_ok:
+            self.cut = True
+            return "".join(out)
+        raise ValueError("string not closed")
+
+    def value(self, depth: int = 0):
+        if depth > 64:
+            raise ValueError("too deep")
+        c = self.peek()
+        if c == "{":
+            return self.obj(depth + 1)
+        if c == "[":
+            return self.arr(depth + 1)
+        if c in ('"', "'"):
+            return self.string()
+        m = self._TOKEN.match(self.s, self.i)
+        if not m:
+            raise ValueError("no value")
+        self.i = m.end()
+        if m.group() in self._WORDS:
+            return self._WORDS[m.group()]
+        return json.loads(m.group())
+
+    def obj(self, depth: int):
+        self.i += 1
+        out: dict = {}
+        while True:
+            c = self.peek()
+            if not c or c == "}":
+                self.i += 1
+                return out
+            if c == ",":
+                self.i += 1
+                continue
+            if c not in ('"', "'"):
+                raise ValueError("object member")
+            key = self.string()
+            if self.peek() == ":":
+                self.i += 1
+                out[key] = self.value(depth)
+            elif self.peek() not in (",", "}", ""):
+                raise ValueError("object member")
+
+    def arr(self, depth: int):
+        self.i += 1
+        out: list = []
+        while True:
+            c = self.peek()
+            if not c or c == "]":
+                self.i += 1
+                return out
+            if c == ",":
+                self.i += 1
+                continue
+            out.append(self.value(depth))
+            if self.peek() not in (",", "]", ""):
+                raise ValueError("array element")
+
+
+def cut_arguments(text: str):
+    """Recover complete members of a JSON object cut off at the end of the history text."""
+    t = text.strip()
+    if not t.startswith("{") or len(t) > LENIENT_MAX:
+        return None
+    r = _Lenient(t)
+    r.cut_ok = True
+    r.i = 1
+    first = r.peek()
+    if first and first not in ('"', "'"):
+        return None
+    out: dict = {}
+    while True:
+        c = r.peek()
+        if not c or c == "}":
+            break
+        if c == ",":
+            r.i += 1
+            continue
+        if c not in ('"', "'"):
+            break
+        try:
+            key = r.string()
+            if r.cut or r.peek() != ":":
+                break
+            r.i += 1
+            value = r.value()
+        except (ValueError, RecursionError):
+            break
+        if r.cut:
+            if isinstance(value, str):
+                out[key] = value
+            break
+        if r.i >= len(t) and not isinstance(value, str):
+            break
+        out[key] = value
+    return out
+
+
+def declared_parameters(tools: Any, name: Any) -> set[str] | None:
+    """Parameter names a request declares for tool `name`, or None when the tool is not declared."""
+    for tool in tools if isinstance(tools, list) else ():
+        if not isinstance(tool, dict):
+            continue
+        fn = tool["function"] if isinstance(tool.get("function"), dict) else tool
+        if isinstance(tool.get("tools"), list):
+            found = declared_parameters(tool["tools"], name)
+            if found is not None:
+                return found
+        if isinstance(name, str) and name and (
+            fn.get("name") == name
+            or (isinstance(fn.get("name"), str) and name.endswith("." + fn["name"]))
+        ):
+            schema = fn.get("parameters") or fn.get("input_schema")
+            props = schema.get("properties") if isinstance(schema, dict) else None
+            return set(props) if isinstance(props, dict) else set()
+    return None
+
+
+def tool_arguments(raw: Any, declared: set[str] | None = None) -> Any:
+    """A call's history arguments in the value form Mistral renders after [ARGS].
+
+    JSON text is decoded (an object, array, number, string or null is kept as that value);
+    a JSON object cut short recovers its complete members (not into {"arguments": ...}, which
+    is what taught the model to write nested arguments); other text stays a string.
+    The history normalizer serializes the returned value exactly once via `arguments_json()`.
+    """
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except ValueError:
+            if declared is None or "arguments" not in declared:
+                cut = cut_arguments(raw)
+                if cut is not None:
+                    return cut
+            return raw
+    return raw
 
 
 def _validate_tool(tool: Any, index: int) -> dict:
@@ -130,6 +341,36 @@ def _validate_tool(tool: Any, index: int) -> dict:
     }
 
 
+_TOOL_ORDERS: "OrderedDict[frozenset, tuple]" = OrderedDict()
+_TOOL_ORDERS_LOCK = threading.Lock()
+_TOOL_ORDERS_MAX = 64
+
+
+def _stable_tool_order(tools: list[dict]) -> list[dict]:
+    """Return the same tool set in the order first seen, keeping the prompt prefix cacheable.
+
+    Clients can list the same MCP tools in a different order after a reconnect; one swap moves
+    the tools block and invalidates the shared conversation prefix.  Duplicates and singletons
+    are left untouched.
+    """
+    if len(tools) < 2:
+        return tools
+    names = [t["function"]["name"] for t in tools]
+    if len(set(names)) != len(names):
+        return tools
+    key = frozenset(names)
+    with _TOOL_ORDERS_LOCK:
+        order = _TOOL_ORDERS.get(key)
+        if order is None:
+            _TOOL_ORDERS[key] = tuple(names)
+            while len(_TOOL_ORDERS) > _TOOL_ORDERS_MAX:
+                _TOOL_ORDERS.popitem(last=False)
+            return tools
+        _TOOL_ORDERS.move_to_end(key)
+    pos = {name: index for index, name in enumerate(order)}
+    return sorted(tools, key=lambda tool: pos[tool["function"]["name"]])
+
+
 def normalize_openai_tools(tools: Any) -> list[dict] | None:
     """Validate OpenAI `tools` and return the canonical wrapped form (None for no tools)."""
     if tools is None:
@@ -138,13 +379,123 @@ def normalize_openai_tools(tools: Any) -> list[dict] | None:
         raise ChatError("tools must be a list of tool objects")
     if not tools:
         return None
-    return [_validate_tool(tool, i) for i, tool in enumerate(tools)]
+    return _stable_tool_order([_validate_tool(tool, i) for i, tool in enumerate(tools)])
 
 
 def canonical_tools(tools: list[dict] | None) -> list[dict] | None:
     if not tools:
         return None
     return [_validate_tool(tool, i) for i, tool in enumerate(tools)]
+
+
+_REFUSAL = re.compile(
+    r"NoSuchTool|rejected before execution|unavailable tool|unknown tool|no such tool|"
+    r"tool '?[\w.:-]+'? (?:does not exist|is not available|not found)",
+    re.IGNORECASE,
+)
+
+
+def _result_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(
+            part.get("text", "") if isinstance(part, dict) else str(part)
+            for part in content
+        )
+    return ""
+
+
+def _history_call_names(messages: Any) -> list[str]:
+    if isinstance(messages, str):
+        try:
+            messages = json.loads(messages)
+        except ValueError:
+            return []
+    if not isinstance(messages, list):
+        return []
+    calls: list[tuple[Any, Any]] = []
+    results: dict[str, str] = {}
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        content = message.get("content")
+        if role == "tool":
+            call_id = message.get("tool_call_id")
+            if isinstance(call_id, str):
+                results[call_id] = _result_text(content)
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    use_id = block.get("tool_use_id")
+                    if isinstance(use_id, str):
+                        results[use_id] = _result_text(block.get("content"))
+        if role != "assistant":
+            continue
+        raw_calls = message.get("tool_calls")
+        if isinstance(raw_calls, str):
+            try:
+                raw_calls = json.loads(raw_calls)
+            except ValueError:
+                raw_calls = []
+        if not isinstance(raw_calls, list):
+            raw_calls = []
+        for call in raw_calls:
+            if not isinstance(call, dict):
+                continue
+            fn = call.get("function")
+            name = fn.get("name") if isinstance(fn, dict) else call.get("name")
+            calls.append((name, call.get("id")))
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    calls.append((block.get("name"), block.get("id")))
+    kept: dict[str, bool] = {}
+    for name, call_id in calls:
+        if not isinstance(name, str) or not name:
+            continue
+        refused = (
+            isinstance(call_id, str)
+            and call_id in results
+            and bool(_REFUSAL.search(results[call_id] or ""))
+        )
+        kept[name] = kept.get(name, False) or not refused
+    names: list[str] = []
+    for name, _call_id in calls:
+        if isinstance(name, str) and name and kept.get(name) and name not in names:
+            names.append(name)
+    return names
+
+
+def parser_tools_with_history(tools: list[dict] | None, messages: Any) -> list[dict] | None:
+    """Declared tools plus tool names called in the conversation history.
+
+    A name whose calls were all answered with a refusal result ("Tool old not found",
+    NoSuchTool, ...) is not added: a client that already rejected an unavailable tool must
+    not get it back as a runnable call.  Raw request messages are expected so tool_call_id
+    links to results are still present.
+    """
+    if not tools:
+        return tools
+    have: set[str] = set()
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        fn = tool["function"] if isinstance(tool.get("function"), dict) else tool
+        name = fn.get("name") if isinstance(fn, dict) else None
+        if isinstance(name, str) and name:
+            have.add(name)
+    extra: list[dict] = []
+    for name in _history_call_names(messages):
+        if name not in have:
+            have.add(name)
+            extra.append({
+                "type": "function",
+                "function": {"name": name, "description": "",
+                             "parameters": {"type": "object", "properties": {}}},
+            })
+    return [*tools, *extra] if extra else tools
 
 
 def _parts_of(content: Any) -> list[dict]:
@@ -246,8 +597,12 @@ def canonicalize_calls(messages: list[dict]) -> list[dict]:
                 continue
             wrapped = isinstance(tc.get("function"), dict)
             fn = tc["function"] if wrapped else tc
-            args = canonical_arguments(fn.get("arguments"))
-            if fn.get("arguments") == args:
+            raw_args = fn.get("arguments")
+            # normalize_openai_messages already decoded and serialized history arguments once;
+            # re-running canonical_arguments on that string would parse a string value like
+            # '"42"' a second time and turn it into the number 42.
+            args = raw_args if isinstance(raw_args, _CanonicalArguments) else canonical_arguments(raw_args)
+            if raw_args == args:
                 new_calls.append(tc)
                 continue
             changed = True
@@ -259,51 +614,17 @@ def canonicalize_calls(messages: list[dict]) -> list[dict]:
     return out if changed else messages
 
 
-def _system_policy(messages: list[dict]) -> list[dict]:
-    """Merge leading system/developer turns, then move late ones to user in place.
+def _late_system_to_user(messages: list[dict]) -> list[dict]:
+    """Keep only the first system message; a later system turn becomes a user turn in place.
 
-    The pack template keeps only one system prompt and writes it at the start of
-    the prompt.  Leading system/developer messages are therefore joined before
-    rendering (all instructions survive), while a system message after the
-    first turn becomes a user message in place, so injecting one later does
-    not rewrite the prompt prefix that the KV cache already holds.
+    The pack template has one [SYSTEM_PROMPT] slot at the start.  Converting a late system or
+    developer message instead of moving it keeps the conversation prefix stable, matching the
+    upstream NemoChonk server policy.
     """
-    if not messages:
-        return messages
-    lead = 0
-    while lead < len(messages) and isinstance(messages[lead], dict):
-        msg = messages[lead]
-        role = "system" if msg.get("role") == "developer" else msg.get("role")
-        if role != "system":
-            break
-        lead += 1
-    out = list(messages)
-    changed = False
-    if lead > 1:
-        texts: list[str] = []
-        for msg in out[:lead]:
-            content = msg.get("content")
-            if isinstance(content, str):
-                texts.append(content)
-            elif isinstance(content, list):
-                texts.append("".join(
-                    str(part.get("text") or "")
-                    for part in content
-                    if isinstance(part, dict) and part.get("type") in TEXT_PART_TYPES
-                ))
-            elif content is not None:
-                texts.append(str(content))
-        merged = {**out[0], "role": "system", "content": "\n\n".join(texts)}
-        out = [merged] + out[lead:]
-        changed = True
-    converted: list[dict] = []
-    for i, msg in enumerate(out):
-        if isinstance(msg, dict) and msg.get("role") == "system" and i > 0:
-            converted.append({**msg, "role": "user"})
-            changed = True
-        else:
-            converted.append(msg)
-    return converted if changed else messages
+    return [
+        {**msg, "role": "user"} if i > 0 and msg.get("role") == "system" else msg
+        for i, msg in enumerate(messages)
+    ]
 
 
 def _order_chat_tool_results(messages: list[dict]) -> None:
@@ -345,12 +666,8 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
 
 
 def prepare_messages(messages: list[dict]) -> list[dict]:
-    normalized = [
-        {**m, "role": "system" if m.get("role") == "developer" else m.get("role")}
-        for m in messages
-    ]
-    normalized = _system_policy(normalized)
-    return canonicalize_calls(merge_turns(normalized))
+    """Apply the pinned NemoChonk template's turn merging and canonical call arguments."""
+    return canonicalize_calls(merge_turns(messages))
 
 
 def _content_text(content: Any, path: str) -> str:
@@ -359,31 +676,54 @@ def _content_text(content: Any, path: str) -> str:
     if isinstance(content, str):
         return content
     if not isinstance(content, list):
-        raise ChatError(f"{path} must be a string or an array of text parts")
+        raise ChatError(f"{path} must be a string or an array of content parts")
     texts: list[str] = []
     for j, part in enumerate(content):
         if not isinstance(part, dict):
-            raise ChatError(f"{path}[{j}] must be an object")
+            continue
         kind = part.get("type")
         if kind in TEXT_PART_TYPES:
-            text = part.get("text")
-            if not isinstance(text, str):
+            if "text" in part and not isinstance(part["text"], str):
                 raise ChatError(f"{path}[{j}].text must be a string")
-            texts.append(text)
+            text = part.get("text", "")
+            if isinstance(text, str):
+                texts.append(text)
         elif kind == "refusal":
-            refusal = part.get("refusal", "")
+            refusal = part.get("refusal") or ""
             if not isinstance(refusal, str):
                 raise ChatError(f"{path}[{j}].refusal must be a string")
             texts.append(refusal)
         elif kind in IMAGE_PART_TYPES:
             raise ChatError("image inputs are not supported by this NemoChonk .strata server")
-        else:
-            raise ChatError(f"{path}[{j}].type {kind!r} is not supported (text parts only)")
+        # Other content part types (files, audio, reasoning payloads, ...) are not read by the
+        # text-only template; upstream serve leaves them out with a debug line instead of failing.
     return "".join(texts)
 
 
-def normalize_openai_messages(messages: Any) -> list[dict]:
-    """Validate an OpenAI messages array and convert it to template message form."""
+def _object_list(value: Any, name: str) -> list[dict]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError as exc:
+            raise ChatError(f"{name} must be a list of objects (a string was sent that is not JSON)") from exc
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise ChatError(f"{name} must be a list of objects")
+    return value
+
+
+def normalize_openai_messages(messages: Any, tools: Any = None) -> list[dict]:
+    """Validate an OpenAI messages array and convert it to template message form.
+
+    `tools` is the request's tools array (optional); it tells the history-arguments
+    normalizer whether a tool really declares a parameter named "arguments".
+    """
+    if isinstance(messages, str):
+        try:
+            messages = json.loads(messages)
+        except ValueError as exc:
+            raise ChatError("messages must be a non-empty array of objects") from exc
     if not isinstance(messages, list) or not messages:
         raise ChatError("messages must be a non-empty array of objects")
     out: list[dict] = []
@@ -408,25 +748,21 @@ def normalize_openai_messages(messages: Any) -> list[dict]:
         }
         if role == "assistant":
             reasoning = msg.get("reasoning_content")
-            if reasoning is not None:
+            if reasoning:
                 if not isinstance(reasoning, str):
                     raise ChatError(f"{path}.reasoning_content must be a string")
-                if reasoning:
-                    entry["reasoning_content"] = reasoning
+                entry["reasoning_content"] = reasoning
             thinking = msg.get("thinking")
-            if thinking is not None:
+            if thinking:
                 if not isinstance(thinking, str):
                     raise ChatError(f"{path}.thinking must be a string")
-                if thinking and "reasoning_content" not in entry:
+                if "reasoning_content" not in entry:
                     entry["thinking"] = thinking
             calls = msg.get("tool_calls")
-            if calls is not None:
-                if not isinstance(calls, list):
-                    raise ChatError(f"{path}.tool_calls must be an array")
+            if calls:
+                call_list = _object_list(calls, f"{path}.tool_calls")
                 normalized_calls = []
-                for j, tc in enumerate(calls):
-                    if not isinstance(tc, dict):
-                        raise ChatError(f"{path}.tool_calls[{j}] must be an object")
+                for j, tc in enumerate(call_list):
                     kind = tc.get("type")
                     if kind is not None and kind != "function":
                         raise ChatError(f"{path}.tool_calls[{j}].type must be 'function'")
@@ -437,7 +773,12 @@ def normalize_openai_messages(messages: Any) -> list[dict]:
                     name = fn.get("name")
                     if not isinstance(name, str) or not name:
                         raise ChatError(f"{path}.tool_calls[{j}] has no function name")
-                    args = canonical_arguments(fn.get("arguments"))
+                    # tool_arguments decodes the raw history text at most once; serialize the
+                    # decoded value directly.  The marker prevents the renderer's
+                    # canonicalize_calls from parsing the serialized JSON a second time.
+                    args = _CanonicalArguments(arguments_json(tool_arguments(
+                        fn.get("arguments"), declared_parameters(tools, name)
+                    )))
                     normalized_calls.append({
                         "type": "function",
                         "function": {"name": name, "arguments": args},
@@ -449,8 +790,7 @@ def normalize_openai_messages(messages: Any) -> list[dict]:
             entry["_call_id"] = msg.get("tool_call_id")
         out.append(entry)
     _order_chat_tool_results(out)
-    out = _system_policy(out)
-    return out
+    return _late_system_to_user(out)
 
 
 def _mark_string(text: str, tags: dict[str, str]) -> str:
@@ -484,8 +824,10 @@ class ChatRenderer:
         def raise_exception(message: str):
             raise ChatError(message)
 
-        def tojson(value: Any, **kwargs: Any) -> str:
-            return json.dumps(value, ensure_ascii=False)
+        def tojson(value: Any, ensure_ascii: bool = False, indent: int | None = None,
+                   separators: tuple[str, str] | None = None, sort_keys: bool = False) -> str:
+            return json.dumps(value, ensure_ascii=ensure_ascii, indent=indent,
+                              separators=separators, sort_keys=sort_keys)
 
         env = ImmutableSandboxedEnvironment(
             trim_blocks=True,

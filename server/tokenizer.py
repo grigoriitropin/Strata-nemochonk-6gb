@@ -1,10 +1,12 @@
 """NemoChonk .strata tokenizer: Tekken v15 byte-level BPE and control tokens."""
 from __future__ import annotations
 
+import bisect
 import codecs
 import json
 import re
 import sys
+import threading
 import unicodedata
 from pathlib import Path
 from typing import Iterable
@@ -193,6 +195,7 @@ class Tokenizer:
         always = [t for t, i in self.special_tokens.items() if self.token_types[i] == 4]
         self._always_re = _alt_literals(always)
         self._special_re = _alt_literals(list(self.special_tokens))
+        self.max_special_len = max((len(token) for token in self.special_tokens), default=1)
         self._piece_cache: dict[str, list[int]] = {}
         self._bytes_cache: dict[int, bytes] = {}
 
@@ -312,6 +315,21 @@ class Tokenizer:
             raise TokenizerError("encode() expects text")
         return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain)
 
+    def encode_marked(self, text: str, parse_special: bool = False,
+                      plain: Iterable[tuple[int, int]] = ()) -> tuple[list[int], list[tuple[int, int]]]:
+        """encode() plus (end offset in text, ids so far) after every special-token match."""
+        if not isinstance(text, str):
+            raise TokenizerError("encode() expects text")
+        marks: list[tuple[int, int]] = []
+        ids = self._encode_matching(text, self._special_re if parse_special else self._always_re, plain, marks)
+        return ids, marks
+
+    def special_token_text(self, token_id: int) -> str | None:
+        """The literal text of a CONTROL/USER_DEFINED token id, or None for a byte token."""
+        if 0 <= token_id < len(self.token_types) and self.token_types[token_id] in (3, 4):
+            return self.tokens[token_id]
+        return None
+
     def token_bytes(self, token_id: int) -> bytes:
         cached = self._bytes_cache.get(token_id)
         if cached is not None:
@@ -353,3 +371,95 @@ class TokenStreamDecoder:
 
     def finish(self) -> str:
         return self._decoder.decode(b"", final=True)
+
+
+def common_prefix_len(a: str, b: str) -> int:
+    """Length of the longest common prefix, by slices (C speed) rather than a per-character loop."""
+    n = min(len(a), len(b))
+    lo, step = 0, 4096
+    while lo < n:
+        hi = min(n, lo + step)
+        if a[lo:hi] != b[lo:hi]:
+            break
+        lo, step = hi, min(step * 2, 1 << 20)
+    else:
+        return n
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if a[lo:mid] == b[lo:mid]:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def plain_agree_until(a, b, limit: int) -> int:
+    """First position below `limit` where two plain-span sequences differ, or `limit`.
+
+    Spans are (start, end), sorted and disjoint.  A position inside a span in one text and not the
+    other is a difference, because it changes whether a literal special token is matched there.
+    """
+    def clip(spans):
+        return [(x, min(y, limit)) for x, y in spans if x < limit and y > x]
+    ca, cb = clip(a), clip(b)
+    for (xa, ya), (xb, yb) in zip(ca, cb):
+        if (xa, ya) != (xb, yb):
+            return min(xa, xb) if xa != xb else min(ya, yb)
+    if len(ca) != len(cb):
+        return (ca if len(ca) > len(cb) else cb)[min(len(ca), len(cb))][0]
+    return limit
+
+
+class PromptEncoder:
+    """`tokenizer.encode(text, parse_special=True, plain=...)` reusing the ids of earlier prompts.
+
+    A chat client resends the whole conversation each turn.  The rendered prompt of turn n+1 shares
+    a long prefix with turn n, so the ids up to a special-token boundary whose surrounding text and
+    plain spans agree are reused and only the tail is encoded.  The tokenizer's encode splits text
+    at special-token matches and BPE-encodes each stretch between matches independently, so reusing
+    past the last boundary where the shared prefix may still change a match is exact.
+    """
+
+    def __init__(self, tokenizer: Tokenizer, keep: int = 4):
+        self.tok = tokenizer
+        self.keep = max(1, int(keep))
+        self.entries: list[tuple[str, tuple, list[int], list[int], list[int]]] = []
+        self.lock = threading.Lock()
+        self.last_reused = 0
+
+    def encode(self, text: str, plain: Iterable[tuple[int, int]] = (), store: bool = True) -> list[int]:
+        plain = tuple(sorted(plain))
+        with self.lock:
+            entries = self.entries
+        margin = self.tok.max_special_len - 1
+        src, cut_k = None, -1
+        for entry in entries:
+            same = plain_agree_until(entry[1], plain, common_prefix_len(entry[0], text))
+            k = bisect.bisect_right(entry[3], same - margin) - 1
+            if k >= 0 and (src is None or entry[3][k] > src[3][cut_k]):
+                src, cut_k = entry, k
+        if src is None:
+            ids, marks = self.tok.encode_marked(text, parse_special=True, plain=plain)
+            ends, counts = [m[0] for m in marks], [m[1] for m in marks]
+            self.last_reused = 0
+        else:
+            c, n = src[3][cut_k], src[4][cut_k]
+            rest = tuple((max(x - c, 0), y - c) for x, y in plain if y > c)
+            tail, marks = self.tok.encode_marked(text[c:], parse_special=True, plain=rest)
+            ids = src[2][:n] + tail
+            ends = src[3][:cut_k + 1] + [c + m[0] for m in marks]
+            counts = src[4][:cut_k + 1] + [n + m[1] for m in marks]
+            self.last_reused = c
+        if not store:
+            return ids
+        old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
+        with self.lock:
+            self.entries = [(text, plain, ids, ends, counts)] + [
+                entry for entry in self.entries if entry is not old
+            ][:self.keep - 1]
+        return list(ids)
+
+    def forget(self, ids: list[int]) -> None:
+        """Drop a prompt that was refused, so it is not kept as a reuse source."""
+        with self.lock:
+            self.entries = [entry for entry in self.entries if entry[2] != ids]

@@ -4,7 +4,8 @@
 //           256x8 sign-mask table; two rows per pass share the activation loads
 //   S3_K:   8 weights = 2 low-bit bytes + 1 high-bit byte -> (q-3.5) from two small float tables, added
 //   MXFP4:  32 weights = 16 nibble bytes -> pshufb with the 2x E2M1 int8 LUT (idea from PR #10138 nc_cpu_mxfp4_avx2.cpp)
-//           -> int32 -> float, one FMA per 8, block scale 0.5*2^(e-127)
+//           -> int32 -> float, one FMA per 8, block scale 0.5*2^(e-127); dense or ReLU^2-sparse (zero activation
+//           quarters/8-float groups skipped) chosen from the measured quarter mask density.
 #include "ncx_cpu_expert_impl.hpp"
 
 #include <immintrin.h>
@@ -56,28 +57,36 @@ inline void rows_e8p_r(const Tables& T, const uint8_t* rowp0, size_t rowb, int n
     for (int r = 0; r < R; ++r) out[r] = hsum8(acc[r]);
 }
 
-inline float row_s3(const Tables& T, const uint8_t* rowp, int nsb, const float* x) {
-    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+template <int R>
+inline void rows_s3_r(const Tables& T, const uint8_t* rowp0, size_t rowb, int nsb, const float* x, float* out) {
+    __m256 acc0[R], acc1[R];
+    for (int r = 0; r < R; ++r) { acc0[r] = _mm256_setzero_ps(); acc1[r] = _mm256_setzero_ps(); }
     for (int s = 0; s < nsb; ++s) {
-        const uint8_t* sb = rowp + (size_t)s * 102;
-        const uint8_t* lo = sb + 6;
-        const uint8_t* hi = sb + 70;
         const float* xs = x + s * 256;
+        const uint8_t* sbp[R];
+        for (int r = 0; r < R; ++r) sbp[r] = rowp0 + (size_t)r * rowb + (size_t)s * 102;
         for (int j = 0; j < 4; ++j) {
-            __m256 b[4];
+            __m256 b[R][4];
             for (int u = 0; u < 8; ++u) {
                 const int g = 8 * j + u;
-                const __m256 ql = _mm256_set_m128(_mm_load_ps(T.s3_lo[lo[2 * g + 1]]), _mm_load_ps(T.s3_lo[lo[2 * g]]));
-                const __m256 w = _mm256_add_ps(ql, _mm256_load_ps(T.s3_hi[hi[g]]));
-                if (u < 4) b[u] = _mm256_mul_ps(w, _mm256_loadu_ps(xs + 8 * g));
-                else b[u - 4] = _mm256_fmadd_ps(w, _mm256_loadu_ps(xs + 8 * g), b[u - 4]);
+                const __m256 xv = _mm256_loadu_ps(xs + 8 * g);
+                for (int r = 0; r < R; ++r) {
+                    const uint8_t* lo = sbp[r] + 6;
+                    const uint8_t* hi = sbp[r] + 70;
+                    const __m256 ql = _mm256_set_m128(_mm_load_ps(T.s3_lo[lo[2 * g + 1]]), _mm_load_ps(T.s3_lo[lo[2 * g]]));
+                    const __m256 w = _mm256_add_ps(ql, _mm256_load_ps(T.s3_hi[hi[g]]));
+                    if (u < 4) b[r][u] = _mm256_mul_ps(w, xv);
+                    else b[r][u - 4] = _mm256_fmadd_ps(w, xv, b[r][u - 4]);
+                }
             }
-            const __m256 blk = _mm256_add_ps(_mm256_add_ps(b[0], b[1]), _mm256_add_ps(b[2], b[3]));
-            if (j & 1) acc1 = _mm256_fmadd_ps(blk, _mm256_set1_ps(sb_scale(sb, j)), acc1);
-            else acc0 = _mm256_fmadd_ps(blk, _mm256_set1_ps(sb_scale(sb, j)), acc0);
+            for (int r = 0; r < R; ++r) {
+                const __m256 blk = _mm256_add_ps(_mm256_add_ps(b[r][0], b[r][1]), _mm256_add_ps(b[r][2], b[r][3]));
+                if (j & 1) acc1[r] = _mm256_fmadd_ps(blk, _mm256_set1_ps(sb_scale(sbp[r], j)), acc1[r]);
+                else acc0[r] = _mm256_fmadd_ps(blk, _mm256_set1_ps(sb_scale(sbp[r], j)), acc0[r]);
+            }
         }
     }
-    return hsum8(_mm256_add_ps(acc0, acc1));
+    for (int r = 0; r < R; ++r) out[r] = hsum8(_mm256_add_ps(acc0[r], acc1[r]));
 }
 
 inline __m256 mx_blk(const uint8_t* wp, const float* xs, __m128i lut, __m128i m0f) {
@@ -109,6 +118,70 @@ inline float row_mx(const Tables& T, const uint8_t* w, const uint8_t* sc, int K,
     return hsum8(_mm256_add_ps(acc0, acc1));
 }
 
+// ReLU^2-sparse MXFP4 32-weight block dot product (skip zero 8-float quarters, bit-exact with dense mx_blk).
+// Weight halves are decoded once per row and the activation quarter is loaded once per active quarter for all R rows.
+template <int R>
+inline void rows_mx_r(const Tables& T, const uint8_t* base, const uint8_t* scb, size_t rb, size_t sb, int r0, int nb,
+                      const float* x, const uint8_t* nz4, float* out) {
+    const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    __m256 acc0[R], acc1[R];
+    for (int r = 0; r < R; ++r) { acc0[r] = _mm256_setzero_ps(); acc1[r] = _mm256_setzero_ps(); }
+    const uint8_t* wr[R];
+    const uint8_t* sr[R];
+    for (int r = 0; r < R; ++r) {
+        wr[r] = base + (size_t)(r0 + r) * rb;
+        sr[r] = scb + (size_t)(r0 + r) * sb;
+    }
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t m = nz4[b];
+        if (!m) continue;
+        const float* xb = x + 32 * b;
+        __m128i e0[R], e1[R];
+        __m256 a[R], bv[R];
+        for (int r = 0; r < R; ++r) {
+            const __m128i raw = _mm_loadu_si128((const __m128i*)(wr[r] + 16 * b));
+            const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(raw, m0f));
+            const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), m0f));
+            e0[r] = _mm_unpacklo_epi8(lo, hi);
+            e1[r] = _mm_unpackhi_epi8(lo, hi);
+            a[r] = _mm256_setzero_ps();
+            bv[r] = _mm256_setzero_ps();
+        }
+        if (m & 3u) {
+            if (m & 1u) {
+                const __m256 xv = _mm256_loadu_ps(xb);
+                for (int r = 0; r < R; ++r) a[r] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(e0[r])), xv);
+            }
+            if (m & 2u) {
+                const __m256 xv = _mm256_loadu_ps(xb + 8);
+                for (int r = 0; r < R; ++r)
+                    bv[r] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(e0[r], 8))), xv);
+            }
+        }
+        if (m & 12u) {
+            if (m & 4u) {
+                const __m256 xv = _mm256_loadu_ps(xb + 16);
+                for (int r = 0; r < R; ++r)
+                    a[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(e1[r])), xv, a[r]);
+            }
+            if (m & 8u) {
+                const __m256 xv = _mm256_loadu_ps(xb + 24);
+                for (int r = 0; r < R; ++r)
+                    bv[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(e1[r], 8))), xv, bv[r]);
+            }
+        }
+        for (int r = 0; r < R; ++r) {
+            const __m256 d = _mm256_add_ps(a[r], bv[r]);
+            const __m256 s = _mm256_set1_ps(T.mx_half[sr[r][b]]);
+            // Keep the previous even/odd accumulator split so the sparse path is bit-exact with dense row_mx.
+            if (b & 1) acc1[r] = _mm256_fmadd_ps(d, s, acc1[r]);
+            else acc0[r] = _mm256_fmadd_ps(d, s, acc0[r]);
+        }
+    }
+    for (int r = 0; r < R; ++r) out[r] = hsum8(_mm256_add_ps(acc0[r], acc1[r]));
+}
+
 }  // namespace
 
 void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
@@ -116,6 +189,38 @@ void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int
     if (code == DC_MX && (K & 63) == 0) {
         const size_t rb = (size_t)(K >> 1), sb = (size_t)(K >> 5);
         const uint8_t* scb = base + (size_t)rows * rb;
+        if (K <= 8192) {
+            const int nb = K >> 5;
+            // 4-bit quarter-nonzero mask per 32-element MXFP4 block (ReLU^2 sparsity in unrotated W2).
+            // _CMP_NEQ_UQ keeps NaN inputs on the dense compute path instead of treating them as zero.
+            uint8_t nz4[256];
+            int nzq = 0;
+            const __m256 z = _mm256_setzero_ps();
+            for (int b = 0; b < nb; ++b) {
+                const float* xb = x + 32 * b;
+                uint8_t m = 0;
+                if (_mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(xb), z, _CMP_NEQ_UQ))) { m |= 1u; ++nzq; }
+                if (_mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(xb + 8), z, _CMP_NEQ_UQ))) { m |= 2u; ++nzq; }
+                if (_mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(xb + 16), z, _CMP_NEQ_UQ))) { m |= 4u; ++nzq; }
+                if (_mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(xb + 24), z, _CMP_NEQ_UQ))) { m |= 8u; ++nzq; }
+                nz4[b] = m;
+            }
+            // Dense pass when at least ~3/4 of the quarters are nonzero (latent/W1 and rotated W2):
+            // skipping so few quarters does not pay for the per-quarter branches.
+            const bool use_sparse = nzq * 4 <= nb * 4 * 3;  // >= 25% zero quarters
+            int i = 0;
+            if (use_sparse) {
+                for (; i + 2 <= nrows; i += 2) rows_mx_r<2>(T, base, scb, rb, sb, r0 + i, nb, x, nz4, out + i);
+                if (i < nrows) rows_mx_r<1>(T, base, scb, rb, sb, r0 + i, nb, x, nz4, out + i);
+            } else {
+                for (; i < nrows; ++i) {
+                    const int r = r0 + i;
+                    out[i] = row_mx(T, base + (size_t)r * rb, scb + (size_t)r * sb, K, x);
+                }
+            }
+            return;
+        }
+        // K > 8192 does not fit the stack quarter-mask buffer: keep the previous dense AVX2 kernel.
         for (int i = 0; i < nrows; ++i) {
             const int r = r0 + i;
             out[i] = row_mx(T, base + (size_t)r * rb, scb + (size_t)r * sb, K, x);
@@ -131,10 +236,9 @@ void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int
             if (i < nrows) rows_e8p_r<1>(T, base + (size_t)(r0 + i) * rowb, rowb, nsb, x, out + i);
             return;
         }
-        for (int i = 0; i < nrows; ++i) {
-            const uint8_t* rowp = base + (size_t)(r0 + i) * rowb;
-            out[i] = row_s3(T, rowp, nsb, x);
-        }
+        int i = 0;
+        for (; i + 2 <= nrows; i += 2) rows_s3_r<2>(T, base + (size_t)(r0 + i) * rowb, rowb, nsb, x, out + i);
+        if (i < nrows) rows_s3_r<1>(T, base + (size_t)(r0 + i) * rowb, rowb, nsb, x, out + i);
         return;
     }
     rows_dot_scalar(T, code, base, rows, K, r0, nrows, x, out);
@@ -168,8 +272,12 @@ void post128_avx2(float* h, int mode) {
     if (mode & 1) {
         const __m256 inv = _mm256_set1_ps(1.0f / 16.0f), c = _mm256_set1_ps(16.0f), z = _mm256_setzero_ps();
         for (int i = 0; i < 16; ++i) {
-            const __m256 r = _mm256_max_ps(_mm256_mul_ps(c, tanh8(_mm256_mul_ps(v[i], inv))), z);
-            v[i] = _mm256_mul_ps(r, r);
+            if (_mm256_movemask_ps(_mm256_cmp_ps(v[i], z, _CMP_LE_OQ)) == 0xFF) {
+                v[i] = z;
+            } else {
+                const __m256 r = _mm256_max_ps(_mm256_mul_ps(c, tanh8(_mm256_mul_ps(v[i], inv))), z);
+                v[i] = _mm256_mul_ps(r, r);
+            }
         }
     }
     if (mode & 2) {

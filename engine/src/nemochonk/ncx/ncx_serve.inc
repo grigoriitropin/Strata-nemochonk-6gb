@@ -48,17 +48,20 @@ static uint64_t ncx_ckpt_bytes(const NcxCkpt& c) {
 
 static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
     const double t0 = e.prof ? now_s() : 0.0;
-    c.blob.resize(ncx_ckpt_layer_bytes() * 32);
+    const size_t layer_b = ncx_ckpt_layer_bytes();
+    size_t layers = 0;
+    for (auto& l : e.L) if (l.mixer == 1) ++layers;
+    // Reserve the full capacity once so the live checkpoint footprint matches checkpoint_reserve_bytes().
+    c.blob.resize(std::max<size_t>(32, layers) * layer_b);
     size_t off = 0;
     for (auto& l : e.L) {
         if (l.mixer != 1) continue;
-        if (off + ncx_ckpt_layer_bytes() > c.blob.size()) c.blob.resize(off + ncx_ckpt_layer_bytes());
         uint8_t* b = c.blob.data() + off;
         CK(cudaMemcpyAsync(b, l.gdp.q_conv, (size_t)DQ * 6, cudaMemcpyDeviceToHost, e.st));
         CK(cudaMemcpyAsync(b + (size_t)DQ * 6, l.gdp.k_conv, (size_t)DK * 6, cudaMemcpyDeviceToHost, e.st));
         CK(cudaMemcpyAsync(b + (size_t)(DQ + DK) * 6, l.gdp.v_conv, (size_t)DV * 6, cudaMemcpyDeviceToHost, e.st));
         CK(cudaMemcpyAsync(b + (size_t)(DQ + DK + DV) * 6, l.gdp.ssm, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyDeviceToHost, e.st));
-        off += ncx_ckpt_layer_bytes();
+        off += layer_b;
     }
     c.blob.resize(off);
     CK(cudaStreamSynchronize(e.st));
@@ -119,22 +122,42 @@ static int ncx_root_pos(const std::vector<int>& ids, int root_min) {
 
 // host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
 static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
-    const int NC = 512;
+    constexpr int kMaxCandidates = 512;
+    if (lg.empty()) return -1;
+    const int NC = std::min<int>(kMaxCandidates, (int)lg.size());
+    auto safe_lg = [&](int id) -> float {
+        const float v = lg[(size_t)id];
+        return std::isfinite(v) ? v : -std::numeric_limits<float>::infinity();
+    };
     std::vector<int> idx(lg.size());
     for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
-    std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) { return lg[(size_t)a] > lg[(size_t)b]; });
+    std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) {
+        const float va = safe_lg(a), vb = safe_lg(b);
+        if (va != vb) return va > vb;
+        return a < b;
+    });
+    // -1 is the caller's "no finite distribution" signal: the request is ended with a
+    // diagnostic instead of emitting <unk> or sampling uniformly over control tokens.
+    const float mx = safe_lg(idx[0]);
+    if (!std::isfinite(mx)) return -1;
+    if (!(temp > 0.f) || !std::isfinite(temp)) return -1;
     int n = NC;
     if (top_k > 0) n = std::min(n, top_k);
     std::vector<double> p((size_t)n);
-    const double mx = lg[(size_t)idx[0]];
     double sum = 0;
-    for (int i = 0; i < n; ++i) { p[(size_t)i] = std::exp((lg[(size_t)idx[(size_t)i]] - mx) / temp); sum += p[(size_t)i]; }
+    for (int i = 0; i < n; ++i) {
+        const float v = safe_lg(idx[(size_t)i]);
+        p[(size_t)i] = std::isfinite(v) ? std::exp((v - mx) / temp) : 0.0;
+        sum += p[(size_t)i];
+    }
+    if (!(sum > 0.0) || !std::isfinite(sum)) return -1;
     for (auto& v : p) v /= sum;
     int keep = n;
     if (min_p > 0) { for (int i = 0; i < n; ++i) if (p[(size_t)i] < min_p * p[0]) { keep = i; break; } }
     if (top_p < 1.0f) { double c = 0; for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (c >= top_p) { keep = i + 1; break; } } }
     double tot = 0;
     for (int i = 0; i < keep; ++i) tot += p[(size_t)i];
+    if (!(tot > 0.0) || !std::isfinite(tot)) return -1;
     double r = std::uniform_real_distribution<double>(0.0, tot)(rng), c = 0;
     for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (r <= c) return idx[(size_t)i]; }
     return idx[0];
@@ -671,6 +694,7 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
         }
         const double pp_ms = (now_s() - t0) * 1000.0;
         if (stopped) {
+            if (e.pp_on) e.pp_end();  // restore borrowed hot slots before the next request (STOP mid-prefill)
             std::printf("DONE 0 %d %.2f 0.00 stopped %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
                         (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0 + e.tier.cpu_expert_calls - c0));
             std::fflush(stdout);
@@ -678,6 +702,7 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
         }
         add_ckpt(false, -1);  // end of prompt
         if (max_new == 0) {
+            if (e.pp_on) e.pp_end();  // prefill-only request: restore borrowed hot slots before the next request
             std::printf("DONE 0 %d %.2f 0.00 length %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
                         (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0 + e.tier.cpu_expert_calls - c0));
             std::fflush(stdout);
@@ -685,15 +710,20 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
         }
         // ---- decode ----
         auto pick = [&]() -> int {
-            if (temp <= 0.f) return e.argmax_row0();
+            if (temp <= 0.f) {
+                bool valid = false;
+                const int id = e.argmax_row0(&valid);
+                return valid ? id : -1;
+            }
             CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
             return ncx_sample(row, temp, top_p, min_p, top_k, rng);
         };
         int next = pick();
         int gen_cnt = 0;
         const char* finish = "length";
+        bool nonfinite_logits = next < 0;
         const double tg0 = now_s();
-        while (next >= 0 && gen_cnt < max_new) {
+        while (!nonfinite_logits && next >= 0 && gen_cnt < max_new) {
             if (stop_req()) { finish = "stopped"; break; }
             std::printf("T %d\n", next);
             std::fflush(stdout);
@@ -706,6 +736,16 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
             live.push_back(next);
             e.logits(0, 1);
             next = pick();
+            if (next < 0) nonfinite_logits = true;
+        }
+        if (e.pp_on) e.pp_end();  // requests that end before the first decode forward (max_new=1, EOS, STOP)
+        if (nonfinite_logits) {
+            std::fprintf(stderr, "[ncx] serve: non-finite logits (no finite value; request ended at pos=%d, generated=%d)\n",
+                         e.pos, gen_cnt);
+            fresh_start();
+            std::printf("ERR nonfinite_logits logits contain no finite values (NaN/Inf); request ended\n");
+            std::fflush(stdout);
+            continue;
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;
         add_ckpt(false, -1);  // end of generation (covers the prompt and every token fed back)

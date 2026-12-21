@@ -36,6 +36,7 @@ from server.chat import (
     ChatRenderer,
     normalize_openai_messages,
     normalize_openai_tools,
+    parser_tools_with_history,
     reasoning_effort,
 )
 from server.completion import CompletionInfo, run_completion
@@ -46,7 +47,7 @@ from server.engine import (
     EngineStartupError,
     NcxServeEngine,
 )
-from server.tokenizer import Tokenizer, TokenizerError
+from server.tokenizer import PromptEncoder, Tokenizer, TokenizerError
 
 MAX_BODY_BYTES = 64 * 1024 * 1024
 OPENAI_MAX_STOP = 4
@@ -81,6 +82,7 @@ ALLOWED_FIELDS = STRATA_HINT_FIELDS | frozenset({
     "min_p",
     "seed",
     "stop",
+    "stop_sequences",
     "n",
     "logprobs",
     "top_logprobs",
@@ -136,6 +138,7 @@ class ChatRequest:
     stops: list[str]
     stream: bool
     include_usage: bool
+    parser_tools: list[dict] | None = None
 
 
 @dataclasses.dataclass
@@ -151,10 +154,22 @@ class ServerState:
     log: Any
     requests_served: int = 0
     requests_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    prompt_encoder: PromptEncoder | None = None
+    raw_output_dir: Path | None = None
 
     def note_request(self) -> None:
         with self.requests_lock:
             self.requests_served += 1
+
+    def encode_prompt(self, messages: list[dict], tools: list[dict] | None, effort: str | None) -> list[int]:
+        text, spans = self.renderer.render_with_plain(messages, tools=tools, effort=effort)
+        if self.prompt_encoder is not None:
+            return self.prompt_encoder.encode(text, plain=spans, store=True)
+        return self.tokenizer.encode(text, parse_special=True, plain=spans)
+
+    def forget_prompt(self, ids: list[int]) -> None:
+        if self.prompt_encoder is not None:
+            self.prompt_encoder.forget(ids)
 
 
 def _log_to_stderr(line: str) -> None:
@@ -256,20 +271,20 @@ def _token_limit(value: Any, name: str) -> int | None:
 
 
 def _stop_strings(req: dict[str, Any]) -> list[str]:
-    value = req.get("stop")
-    if value is None:
-        return []
-    if isinstance(value, str):
-        stops = [value]
-    elif isinstance(value, list):
-        if not all(isinstance(x, str) for x in value):
+    stop = req.get("stop")
+    if stop is not None:
+        stop = [stop] if isinstance(stop, str) else stop
+        if not isinstance(stop, list) or not all(isinstance(x, str) for x in stop):
             raise RequestError("stop must be a string or a list of strings")
-        if len(value) > OPENAI_MAX_STOP:
+        if len(stop) > OPENAI_MAX_STOP:
             raise RequestError(f"stop takes at most {OPENAI_MAX_STOP} strings")
-        stops = value
+    elif req.get("stop_sequences") is not None:
+        stop = req.get("stop_sequences")
+        if not isinstance(stop, list) or not all(isinstance(x, str) for x in stop):
+            raise RequestError("stop_sequences must be a list of strings")
     else:
-        raise RequestError("stop must be a string or a list of strings")
-    return [s for s in stops if s]
+        return []
+    return [s for s in stop if s]
 
 
 def prepare_chat_request(req: Any) -> ChatRequest:
@@ -307,15 +322,8 @@ def prepare_chat_request(req: Any) -> ChatRequest:
         if any(m != "text" for m in modalities):
             raise RequestError("only text output is supported (modalities must be [\"text\"])")
 
-    reasoning = req.get("reasoning")
-    if reasoning is not None:
-        if not isinstance(reasoning, dict):
-            raise RequestError("reasoning must be an object")
-        if reasoning.get("effort") is not None and not isinstance(reasoning.get("effort"), str):
-            raise RequestError("reasoning.effort must be a string")
-
-    messages = normalize_openai_messages(req.get("messages"))
     try:
+        messages = normalize_openai_messages(req.get("messages"), req.get("tools"))
         tools = normalize_openai_tools(req.get("tools"))
         effort = reasoning_effort(req, default="high")
     except ChatError as exc:
@@ -440,6 +448,7 @@ def prepare_chat_request(req: Any) -> ChatRequest:
         stops=stops,
         stream=stream,
         include_usage=include_usage,
+        parser_tools=parser_tools_with_history(tools, req.get("messages")),
     )
 
 
@@ -508,6 +517,45 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
                 "code": code,
             }
         })
+
+    def _new_raw_ids(self) -> list[int] | None:
+        return [] if self.state.raw_output_dir is not None else None
+
+    def _save_raw_output(self, completion_id: str, raw_ids: list[int] | None,
+                         finish_reason: str | None, error: str | None = None) -> None:
+        """Atomically save raw generated tokens and decoded text before output parsing."""
+        if raw_ids is None or self.state.raw_output_dir is None:
+            return
+        if not raw_ids and error is None:
+            return
+        try:
+            raw_text = self.state.tokenizer.decode(raw_ids)
+        except Exception as exc:  # noqa: BLE001
+            raw_text = ""
+            detail = f"decode failed: {type(exc).__name__}: {exc}"
+            error = detail if error is None else f"{error}; {detail}"
+        payload: dict[str, Any] = {
+            "request_id": completion_id,
+            "created": time.time(),
+            "raw_token_ids": raw_ids,
+            "raw_text": raw_text,
+        }
+        if finish_reason is not None:
+            payload["finish_reason"] = finish_reason
+        if error is not None:
+            payload["error"] = error
+        path = self.state.raw_output_dir / f"{completion_id}.json"
+        tmp = self.state.raw_output_dir / f".{completion_id}.{uuid.uuid4().hex}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(payload, ensure_ascii=False))
+            os.replace(tmp, path)
+        except OSError as exc:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            self.state.log(f"[http] raw output write failed for {completion_id}: {exc}")
 
     def _read_json_body(self) -> Any:
         transfer = (self.headers.get("Transfer-Encoding") or "").lower()
@@ -684,9 +732,7 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
 
         with self._watch_client() as cancel_event:
             try:
-                prompt_ids = self.state.renderer.encode(
-                    self.state.tokenizer, request.messages, request.tools, request.effort
-                )
+                prompt_ids = self.state.encode_prompt(request.messages, request.tools, request.effort)
             except (ChatError, TokenizerError) as exc:
                 self._send_error(400, str(exc))
                 return
@@ -700,9 +746,11 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
             try:
                 max_new = _check_context(len(prompt_ids), self.state.ctx, request.token_cap)
             except RequestError as exc:
+                self.state.forget_prompt(prompt_ids)
                 self._send_error(400, str(exc))
                 return
             if cancel_event.is_set():
+                self.state.forget_prompt(prompt_ids)
                 return
 
             try:
@@ -711,19 +759,24 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
                     cancel_event=cancel_event,
                 )
             except EngineRequestCancelled:
+                self.state.forget_prompt(prompt_ids)
                 self.state.log("[http] request cancelled while waiting for the engine")
                 return
             except EngineStartupError as exc:
+                self.state.forget_prompt(prompt_ids)
                 self._send_error(503, str(exc), "server_error", code="engine_startup_error")
                 return
             except EngineError as exc:
+                self.state.forget_prompt(prompt_ids)
                 self._send_error(503, str(exc), "server_error", code="engine_error")
                 return
             if cancel_event.is_set():
+                self.state.forget_prompt(prompt_ids)
                 return
             try:
                 max_new = _check_context(len(prompt_ids), actual_ctx, request.token_cap)
             except RequestError as exc:
+                self.state.forget_prompt(prompt_ids)
                 self._send_error(400, str(exc))
                 return
 
@@ -750,6 +803,9 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
         reasoning_parts: list[str] = []
         tool_calls: list[dict[str, Any]] = []
         info: CompletionInfo | None = None
+        raw_ids = self._new_raw_ids()
+        raw_finish: str | None = None
+        raw_error: str | None = None
         stream = run_completion(
             self.state.engine,
             self.state.tokenizer,
@@ -760,8 +816,9 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
             progress_log=self.state.log,
             request_id=completion_id,
             cancel_event=cancel_event,
-            tools=request.tools,
+            tools=request.parser_tools if request.parser_tools is not None else request.tools,
             declared_only=True,
+            raw_ids=raw_ids,
         )
         try:
             for item in stream:
@@ -783,10 +840,15 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
                     })
                 elif kind == "finish":
                     info = item[1]
-        except EngineRequestCancelled:
+                    raw_finish = info.finish_reason if info is not None else None
+        except EngineRequestCancelled as exc:
+            raw_error = f"{type(exc).__name__}: {exc}"
             self.state.log("[http] request cancelled while waiting for the engine")
             return
         except EngineRequestError as exc:
+            raw_error = f"{type(exc).__name__}: {exc}"
+            if exc.code == "prompt_exceeds_ctx":
+                self.state.forget_prompt(prompt_ids)
             if cancel_event.is_set():
                 self.state.log(f"[http] request cancelled after engine error: {exc}")
                 return
@@ -795,12 +857,14 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
             self._send_error(status, message, kind, code=exc.code)
             return
         except EngineError as exc:
+            raw_error = f"{type(exc).__name__}: {exc}"
             if cancel_event.is_set():
                 self.state.log(f"[http] request cancelled while the engine stopped: {exc}")
                 return
             self._send_error(503, str(exc), "server_error", code="engine_error")
             return
         except Exception as exc:  # noqa: BLE001 - report server failures as JSON, never truncate silently
+            raw_error = f"{type(exc).__name__}: {exc}"
             self.state.log(f"[http] completion failed: {traceback.format_exc()}")
             if not cancel_event.is_set():
                 self._send_error(500, f"completion failed: {exc}", "server_error")
@@ -810,6 +874,7 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
                 stream.close()
             except Exception as exc:  # noqa: BLE001
                 self.state.log(f"[http] closing completion failed: {type(exc).__name__}: {exc}")
+            self._save_raw_output(completion_id, raw_ids, raw_finish, raw_error)
         if cancel_event.is_set():
             return
         if info is None:
@@ -892,6 +957,9 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
         if cancel_event.is_set():
             return
         info: CompletionInfo | None = None
+        raw_ids = self._new_raw_ids()
+        raw_finish: str | None = None
+        raw_error: str | None = None
         stream = run_completion(
             self.state.engine,
             self.state.tokenizer,
@@ -902,8 +970,9 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
             progress_log=self.state.log,
             request_id=completion_id,
             cancel_event=cancel_event,
-            tools=request.tools,
+            tools=request.parser_tools if request.parser_tools is not None else request.tools,
             declared_only=True,
+            raw_ids=raw_ids,
         )
         sending = True
         try:
@@ -932,6 +1001,7 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
                     info = item[1]
                     if info is None:
                         raise RuntimeError("completion finished without completion info")
+                    raw_finish = info.finish_reason
                     usage = _usage_payload(info)
                     final = chunk({}, info.finish_reason)
                     if request.include_usage:
@@ -952,15 +1022,20 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
                     break
             if info is None and not cancel_event.is_set():
                 raise RuntimeError("the engine stream ended without a finish line")
-        except EngineRequestCancelled:
+        except EngineRequestCancelled as exc:
+            raw_error = f"{type(exc).__name__}: {exc}"
             cancel_event.set()
             sending = False
             self.state.log("[http] stream cancelled while waiting for the engine")
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as exc:
+            raw_error = f"{type(exc).__name__}: {exc}"
             cancel_event.set()
             self.state.log(f"[http] client disconnected during SSE: {type(exc).__name__}: {exc}")
             sending = False
         except EngineRequestError as exc:
+            raw_error = f"{type(exc).__name__}: {exc}"
+            if exc.code == "prompt_exceeds_ctx":
+                self.state.forget_prompt(prompt_ids)
             status, message = self._engine_exception_status(exc)
             error = {"message": message, "type": "invalid_request_error" if status == 400 else "server_error",
                      "code": exc.code}
@@ -975,6 +1050,7 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
                     cancel_event.set()
                 sending = False
         except EngineError as exc:
+            raw_error = f"{type(exc).__name__}: {exc}"
             self.state.log(f"[http] engine error during SSE: {exc}")
             if cancel_event.is_set():
                 sending = False
@@ -986,6 +1062,7 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
                     cancel_event.set()
                 sending = False
         except Exception as exc:  # noqa: BLE001
+            raw_error = f"{type(exc).__name__}: {exc}"
             self.state.log(f"[http] stream failed: {traceback.format_exc()}")
             if not cancel_event.is_set() and sending:
                 try:
@@ -999,6 +1076,7 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
                 stream.close()
             except Exception as exc:  # noqa: BLE001
                 self.state.log(f"[http] closing stream failed: {type(exc).__name__}: {exc}")
+            self._save_raw_output(completion_id, raw_ids, raw_finish, raw_error)
         if cancel_event.is_set():
             return
 
@@ -1052,6 +1130,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="seconds to wait for the engine READY line (default 1800)")
     parser.add_argument("--ncx-arg", action="append", default=[], metavar="ARG",
                         help="extra argument forwarded verbatim to ncx serve (repeatable)")
+    parser.add_argument("--raw-output-dir", default=None, metavar="DIR",
+                        help="write each request's raw generated token ids and decoded text "
+                             "(before output parsing) to DIR/<request-id>.json")
     return parser
 
 
@@ -1062,6 +1143,18 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write("server: error: --port must be between 1 and 65535\n")
         return 2
     log = _log_to_stderr
+    raw_output_dir: Path | None = None
+    if args.raw_output_dir:
+        raw_output_dir = Path(args.raw_output_dir).expanduser()
+        try:
+            raw_output_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            sys.stderr.write(f"server: error: --raw-output-dir cannot be created: {exc}\n")
+            return 2
+        if not raw_output_dir.is_dir():
+            sys.stderr.write(f"server: error: --raw-output-dir is not a directory: {raw_output_dir}\n")
+            return 2
+        raw_output_dir = raw_output_dir.resolve()
     try:
         model_path = resolve_model_path(args.model)
         tokenizer_dir = resolve_tokenizer_dir(model_path, args.tokenizer)
@@ -1100,6 +1193,8 @@ def main(argv: list[str] | None = None) -> int:
         engine=engine,
         created=int(time.time()),
         log=log,
+        prompt_encoder=PromptEncoder(tokenizer),
+        raw_output_dir=raw_output_dir,
     )
     try:
         server = OpenAIHTTPServer((args.host, args.port), state)

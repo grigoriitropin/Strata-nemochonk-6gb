@@ -351,7 +351,17 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
     }
     if (const char* s = std::getenv("NCX_CPU_INT8")) set_int8(std::atoi(s) != 0);
     if (const char* s = std::getenv("NCX_CPU_GROUP")) I.group = std::atoi(s) != 0;
-    for (int i = 1; i < I.nthreads; ++i) I.workers.emplace_back([&I] { I.worker_main(); });
+    try {
+        for (int i = 1; i < I.nthreads; ++i) I.workers.emplace_back([&I] { I.worker_main(); });
+    } catch (...) {
+        // A partly built thread vector must be stopped and joined before unwinding: destroying
+        // joinable std::thread objects calls std::terminate. Stop/wake the workers already spawned.
+        I.stop.store(true, std::memory_order_seq_cst);
+        I.wake_gen.fetch_add(1, std::memory_order_seq_cst);
+        I.wake_gen.notify_all();
+        for (auto& t : I.workers) if (t.joinable()) t.join();
+        throw;
+    }
 }
 
 NcxCpuExpertPool::~NcxCpuExpertPool() {

@@ -46,9 +46,14 @@ def run_completion(
     cancel_event: threading.Event | None = None,
     tools: list[dict] | None = None,
     declared_only: bool = False,
+    raw_ids: list[int] | None = None,
 ) -> Iterator[tuple]:
     """Yield ("reasoning"|"content", text), ("tool_call", index, id, name, args),
-    ("ping", progress) and finally ("finish", CompletionInfo)."""
+    ("ping", progress) and finally ("finish", CompletionInfo).
+
+    When `raw_ids` is passed, every generated token id is appended to it before any
+    detokenization or output parsing, for malformed-call diagnostics.
+    """
     parser = OutputParser(tools=tools, declared_only=declared_only)
     stop_filter = StopFilter(stops)
     detok = tokenizer.detokenizer()
@@ -116,6 +121,8 @@ def run_completion(
                 if stop_hit:
                     continue
                 tid = int(item[1])
+                if raw_ids is not None:
+                    raw_ids.append(tid)
                 if eos_id is not None and tid == eos_id:
                     if reporter is not None:
                         reporter.note_token(parser.in_think)
@@ -125,7 +132,12 @@ def run_completion(
                     reasoning_tokens += 1
                 text = detok.feed(tid)
                 if text:
-                    events = parser.feed(text)
+                    special = (
+                        tokenizer.special_token_text(tid)
+                        if hasattr(tokenizer, "special_token_text")
+                        else None
+                    )
+                    events = parser.feed(text, special=special)
                     if reporter is not None:
                         for event in events:
                             if event[0] == "reasoning":

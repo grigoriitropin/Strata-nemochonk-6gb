@@ -350,14 +350,14 @@ class NcxServeEngine:
         top_p = sampling.get("top_p")
         if top_p is not None and float(top_p) < 1.0:
             keys.append(f"top_p={float(top_p)!r}")
-        min_p = sampling.get("min_p")
-        if min_p is not None:
-            keys.append(f"min_p={float(min_p)!r}")
         top_k = sampling.get("top_k")
         if top_k is not None and int(top_k) > 0:
             keys.append(f"top_k={int(top_k)}")
+        min_p = sampling.get("min_p")
+        if min_p is not None:
+            keys.append(f"min_p={float(min_p)!r}")
         seed = sampling.get("seed")
-        if seed is not None:
+        if seed is not None and int(seed) > 0:
             keys.append(f"seed={int(seed)}")
         return keys
 
