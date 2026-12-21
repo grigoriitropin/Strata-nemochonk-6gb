@@ -463,21 +463,21 @@ void test_home_and_transfer_paths() {
 }
 
 void test_aux_models() {
-    CpuHostModel none = cpu_host_model(0, 8, true);
+    CpuHostModel none = cpu_host_model(0, 8, 80, true);
     check(none.workers == 0 && none.pinned_fixed == 0 && none.pageable_staging == 0, "CPU off has zero footprint");
-    CpuHostModel m = cpu_host_model(8, 8, true);
-    const uint64_t rows = 8;
+    CpuHostModel m = cpu_host_model(8, 8, 80, true);
+    const uint64_t rows = 8, pairs = 80;
     const uint64_t h_lat = rows * kCpuLat * 2;
     const uint64_t h_zf = rows * kCpuLat * 4;
-    const uint64_t h_ycpu = rows * kCpuTopK * kCpuLat * 4;
+    const uint64_t h_ycpu = pairs * kCpuLat * 4;
     check(m.pageable_staging == h_lat + h_zf + h_ycpu, "CPU pageable staging vector bytes");
     check(m.pinned_fixed == h_lat + h_ycpu + 6ull * kCpuTopK * kCpuLat * 4 + 6ull * kCpuTopK * 4,
           "CPU pinned + mapped staging bytes");
     check(m.workers > 8ull * kCpuThreadReserveBytes && m.workers < 16ull * kMiB, "CPU worker model is conservative and bounded");
-    // decode_rows > 8 clamps to decode_like bound
-    CpuHostModel clamp = cpu_host_model(1, 1024, false);
-    CpuHostModel eight = cpu_host_model(1, 8, false);
-    check(clamp.pageable_staging == eight.pageable_staging && clamp.workers == eight.workers, "CPU staging sized to T<=8");
+    // prefill: token rows and pair staging grow with the chunk (no T<=8 clamp)
+    CpuHostModel pf = cpu_host_model(1, 1024, 2048, false);
+    CpuHostModel small = cpu_host_model(1, 8, 80, false);
+    check(pf.pageable_staging > small.pageable_staging && pf.workers > small.workers, "prefill staging sized by Tmax and the pair cap");
     // checkpoint reserve: 32 layers capacity + token vector, 12 checkpoints
     const uint64_t l = 1000;
     const uint64_t r = checkpoint_reserve_bytes(l, 8, 12, 1024);

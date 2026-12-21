@@ -421,6 +421,38 @@ void test_hot_fits_and_shortage() {
                              all_prot, promo_slot1, 1, true), "pool_heat no victim + tmp full returns false");
 }
 
+void test_prefill_cpu_plan() {
+    const CpuExpertCost mx = cpu_expert_cost(9, 9);  // 9 = MXFP4
+    const CpuExpertCost s3 = cpu_expert_cost(3, 3);  // 3 = S3_K
+    check(mx.of(1) < 255.0 && mx.of(2) < 255.0 && mx.of(3) > 255.0, "MX CPU cost crosses one slab copy between k=2 and 3");
+    check(s3.of(2) < 255.0 && s3.of(4) > 255.0, "S3 CPU cost crosses one slab copy between k=2 and 4");
+    // sorted by ascending pairs; copy 255 us per expert
+    const int k[6] = {1, 1, 2, 5, 20, 100};
+    const CpuExpertCost c[6] = {mx, mx, mx, mx, mx, mx};
+    const PrefillCpuPlan p = plan_prefill_cpu(k, c, 6, 255.0, kCpuPrefillMaxPairs, kCpuPrefillMaxPairs);
+    check(p.admitted == 3, "admits while max(copy, cpu) shrinks");
+    check(p.copy_us == 255.0 * 3 && p.cpu_us == mx.of(1) + mx.of(1) + mx.of(2), "plan tracks both paths");
+    check(std::max(p.copy_us, p.cpu_us) < std::max(255.0 * 3, mx.of(1) + mx.of(1) + mx.of(2) + mx.of(5)), "next expert would grow the maximum");
+    const PrefillCpuPlan capped = plan_prefill_cpu(k, c, 6, 255.0, 2, kCpuPrefillMaxPairs);
+    check(capped.admitted == 2, "pair cap bounds the admission");
+    const PrefillCpuPlan none = plan_prefill_cpu(k, c, 6, 1.0, kCpuPrefillMaxPairs, kCpuPrefillMaxPairs);
+    check(none.admitted == 0, "a cheap copy path admits nothing");
+    const PrefillCpuPlan all = plan_prefill_cpu(k, c, 1, 1000.0, kCpuPrefillMaxPairs, kCpuPrefillMaxPairs);
+    const PrefillCpuPlan paircap = plan_prefill_cpu(k, c, 6, 255.0, kCpuPrefillMaxPairs, 3);
+    check(paircap.admitted == 2 && paircap.admitted_pairs == 2, "pair cap bounds the CPU jobs");
+    // boundary: the last expert fits exactly, one more pair would overflow
+    const int k2[3] = {1, 1, 1};
+    const PrefillCpuPlan exact = plan_prefill_cpu(k2, c, 3, 255.0, kCpuPrefillMaxPairs, 2);
+    check(exact.admitted == 2 && exact.admitted_pairs == 2, "exact pair fit is admitted");
+    const PrefillCpuPlan over = plan_prefill_cpu(k2, c, 3, 255.0, kCpuPrefillMaxPairs, 1);
+    check(over.admitted == 1 && over.admitted_pairs == 1, "the expert that would overflow is rejected");
+    // a single expert larger than the whole staging cap is never admitted
+    const int kbig[1] = {100000};
+    const PrefillCpuPlan big = plan_prefill_cpu(kbig, c, 1, 255.0, kCpuPrefillMaxPairs, kCpuPrefillMaxPairs);
+    check(big.admitted == 0 && big.admitted_pairs == 0, "an expert above the pair cap is rejected");
+    check(all.admitted == 1 && all.cpu_us == mx.of(1), "one expert at a time never exceeds the copy path it replaces (1000 us each)");
+}
+
 void test_promo_constants() {
     check(kAdmitMargin == 1.0f, "fixed admission margin 1.0");
     check(promo_heat_ok(1.5f, 0), "heat threshold inclusive");
@@ -443,6 +475,7 @@ int main() {
     test_promo_pending_lifecycle();
     test_hot_fits_and_shortage();
     test_promo_constants();
+    test_prefill_cpu_plan();
     if (g_fails) {
         std::fprintf(stderr, "FAIL: ncx_pool_policy_test (%d failures)\n", g_fails);
         return 1;

@@ -2607,7 +2607,8 @@ ncx::rambudget::HostBudgetInputs Engine::host_budget_inputs() const {
         in.checkpoints = ncx::rambudget::checkpoint_reserve_bytes(layer_bytes, count_gdp_layers(), serve_max_ckpts, max_ctx);
     }
     in.parking = (kvoff.on && park_mib > 0) ? ((uint64_t)park_mib << 20) : 0;
-    const ncx::rambudget::CpuHostModel cpu = ncx::rambudget::cpu_host_model(budget_cpu_threads(), Tmax, budget_cpu_mapped());
+    const int cpu_pair_rows = (int)std::max<size_t>((size_t)8 * TOPK, (size_t)ncx::poolpolicy::kCpuPrefillMaxPairs);  // decode 8 x top-k, prefill capped by the admission
+    const ncx::rambudget::CpuHostModel cpu = ncx::rambudget::cpu_host_model(budget_cpu_threads(), Tmax, cpu_pair_rows, budget_cpu_mapped());
     in.cpu_workers = cpu.workers;
     in.cpu_staging = cpu.pageable_staging;
     const ncx::Tensor* et = pack.find("tok_embeddings.weight");
@@ -4112,8 +4113,11 @@ void Engine::setup_experts() {
     // Measure the pinned H2D link before sizing the expert pool: the transient 256 MiB probe buffer cannot be
     // carved out of the VRAM budget once the pool has claimed it under a small reserve.
     if (cpu_threads < 0 && std::getenv("NCX_CPU_EXPERTS") == nullptr && acfg.cpu_off_link_gbs > 0) link_gbs = probe_pinned_h2d_bandwidth_gbs();
-    const size_t cpu_decode_rows = (size_t)std::min(Tmax, 8);
-    const size_t cpu_side_bytes = cpu_decode_rows * (size_t)TOPK * ((size_t)LAT * 4 + 4);
+    const size_t cpu_decode_rows = (size_t)std::min(Tmax, 8);  // decode batches are <= 8 rows
+    const size_t cpu_token_rows = (size_t)Tmax;                // latent staging: decode rows or a full prefill chunk
+    // CPU-served pair staging: decode at most 8 x top-k, prefill bounded by the admission cap (kCpuPrefillMaxPairs).
+    const size_t cpu_pair_rows = std::max<size_t>(cpu_decode_rows * (size_t)TOPK, (size_t)ncx::poolpolicy::kCpuPrefillMaxPairs);
+    const size_t cpu_side_bytes = cpu_pair_rows * ((size_t)LAT * 4 + 4);
     size_t fb2 = 0, tb2 = 0;
     ncx_mem_info(&fb2, &tb2);
     const size_t used_pre = tb2 - fb2;
@@ -4297,9 +4301,9 @@ void Engine::setup_experts() {
         if (thr > 0) {
           try {
             cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
-            h_lat.assign(cpu_decode_rows * LAT, 0);
-            h_zf.assign(cpu_decode_rows * LAT, 0.f);
-            h_ycpu.assign(cpu_decode_rows * TOPK * LAT, 0.f);
+            h_lat.assign(cpu_token_rows * LAT, 0);
+            h_zf.assign(cpu_token_rows * LAT, 0.f);
+            h_ycpu.assign(cpu_pair_rows * LAT, 0.f);
 #if defined(STRATA_USE_HIP)
             // pageable cudaMemcpyAsync is synchronous on HIP: the host would drain the stream at every CPU-expert copy. Pin the vectors (they are never resized).
             const bool reg_lat = cudaHostRegister(h_lat.data(), h_lat.size() * 2, cudaHostRegisterPortable) == cudaSuccess;
@@ -4330,8 +4334,8 @@ void Engine::setup_experts() {
                 std::fprintf(stderr, "[ncx] CPU host staging: pinned allocation failed for%s; using pageable fallback\n", missing);
             }
 #endif
-            d_ycpu = dalloc<float>(cpu_decode_rows * TOPK * LAT);
-            d_cpidx = dalloc<int>(cpu_decode_rows * TOPK);
+            d_ycpu = dalloc<float>(cpu_pair_rows * LAT);
+            d_cpidx = dalloc<int>(cpu_pair_rows);
             if (cpu_mapped) {
                 const size_t nm = (size_t)6 * TOPK;
                 const bool ok_m = cudaHostAlloc((void**)&h_ycpu_m, nm * LAT * 4, cudaHostAllocMapped) == cudaSuccess &&
@@ -5188,6 +5192,9 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     const int P = T * TOPK;
     const bool decode_like = (T <= 8);
     const bool use_cpu = cpool && decode_like && (!async_promo || cpu_max_pinned > 0 || cpu_max_pageable > 0);
+    // CPU-assisted prefill (strategy B): the least-loaded misses of a prefill chunk compute on the CPU
+    // beside the pf_pipe copies; the admission below decides how many.
+    const bool prefill_cpu = cpool && !decode_like;
     const double ht_a = prof ? now_s() : 0.0;
     if (phase != 3 && phase != 5) {
         if (decode_like) {
@@ -5196,7 +5203,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         }
         pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty();
         CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
-        if (use_cpu) CK(cudaMemcpyAsync(h_lat_data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
+        if (use_cpu || prefill_cpu) CK(cudaMemcpyAsync(h_lat_data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
         xs.z = d_latent;
         CK(cudaEventRecord(ev_ids, st));  // the host waits for the ids on this event, not for the whole stream: the early expert launch below is queued behind it
         if (pp.early) {  // the experts that are in the pool right now run straight away, from the device-side table; the pairs of absent experts are skipped by the kernels
@@ -5251,6 +5258,38 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     std::vector<int> resident = std::move(split.resident);
     std::vector<int> missing = std::move(split.missing);
     std::vector<int> cpu_list = std::move(split.cpu);
+    if (prefill_cpu && !missing.empty()) {
+        // Strategy B: hand the experts with the fewest routed tokens to the CPU. The CPU chain runs
+        // beside the copy engine, so one expert is admitted only while max(copies, CPU) does not grow.
+        std::vector<std::pair<int, int>> cand;  // (tokens, expert)
+        cand.reserve(missing.size());
+        for (int e : missing) cand.emplace_back((int)by_e[(size_t)e].size(), e);
+        std::sort(cand.begin(), cand.end());
+        const int nc = (int)std::min<size_t>(cand.size(), (size_t)ncx::poolpolicy::kCpuPrefillMaxPairs);
+        std::vector<int> kcnt((size_t)nc);
+        std::vector<ncx::poolpolicy::CpuExpertCost> kcost((size_t)nc);
+        double slab_sum = 0;
+        for (int i = 0; i < nc; ++i) {
+            const int g = base_g + cand[(size_t)i].second;
+            kcnt[(size_t)i] = cand[(size_t)i].first;
+            kcost[(size_t)i] = ncx::poolpolicy::cpu_expert_cost(h_tab_meta[(size_t)g].c1, h_tab_meta[(size_t)g].c2);
+            slab_sum += (double)pack.experts[(size_t)g].bytes;
+        }
+        const double copy_us = (link_gbs > 0 && nc > 0) ? slab_sum / (double)nc / (link_gbs * 1e9) * 1e6 : 260.0;
+        const ncx::poolpolicy::PrefillCpuPlan plan = ncx::poolpolicy::plan_prefill_cpu(kcnt.data(), kcost.data(), nc, copy_us, ncx::poolpolicy::kCpuPrefillMaxPairs, ncx::poolpolicy::kCpuPrefillMaxPairs);
+        std::vector<char> to_cpu((size_t)NEXP, 0);
+        for (int i = 0; i < plan.admitted; ++i) to_cpu[(size_t)cand[(size_t)i].second] = 1;
+        std::vector<int> rest;
+        rest.reserve(missing.size() - (size_t)plan.admitted);
+        for (int e : missing) { if (to_cpu[(size_t)e]) cpu_list.push_back(e); else rest.push_back(e); }
+        missing.swap(rest);
+        if (prof) {
+            int admitted_pairs = 0;
+            for (int i = 0; i < plan.admitted; ++i) admitted_pairs += kcnt[(size_t)i];
+            std::fprintf(stderr, "[pf-cpu] admit %d/%zu experts (%d pairs): copies %.1f -> %.1f ms, cpu %.1f ms (copy %.0f us/expert)\n",
+                         plan.admitted, cand.size(), admitted_pairs, 0.001 * copy_us * (double)cand.size(), 0.001 * plan.copy_us, 0.001 * plan.cpu_us, copy_us);
+        }
+    }
     pp.cpu_list = cpu_list;
     // Can all missing experts be admitted (hot slots + cold-miss temp scratch for pool_heat) in one batch?
     auto hot_fits = [&](const std::vector<int>& miss, bool protect_resident) -> bool {
@@ -5354,6 +5393,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 cpair.push_back(p);
             }
             ++tier.cpu_expert_calls;
+        }
+        const size_t cpu_stage_bound = std::max<size_t>((size_t)8 * TOPK, (size_t)ncx::poolpolicy::kCpuPrefillMaxPairs);
+        if (cjobs.size() > cpu_stage_bound) {  // staging (h_ycpu / d_ycpu / d_cpidx) is sized to this bound
+            std::fprintf(stderr, "CPU expert staging overflow: %zu jobs > %zu\n", cjobs.size(), cpu_stage_bound);
+            std::exit(7);
         }
         ++tier.cpu_batches;
         tier.cpu_jobs += cjobs.size();

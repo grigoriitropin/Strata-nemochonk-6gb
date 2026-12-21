@@ -679,20 +679,21 @@ struct CpuHostModel {
     uint64_t pinned_fixed = 0;     // h_lat_pin / h_ycpu_pin and mapped output staging
 };
 
-inline CpuHostModel cpu_host_model(int threads, int decode_rows, bool mapped_pinned) {
+inline CpuHostModel cpu_host_model(int threads, int token_rows, int pair_rows, bool mapped_pinned) {
     CpuHostModel m;
     if (threads <= 0) return m;
-    const int rows = std::max(1, std::min(decode_rows, 8));
+    const uint64_t rows = (uint64_t)std::max(1, token_rows);       // latent rows: Tmax (decode and prefill)
+    const uint64_t pairs = (uint64_t)std::max(1, pair_rows);       // CPU-served pair staging: decode 8 x top-k, prefill capped
     const uint64_t t = (uint64_t)threads;
-    const uint64_t h_lat = (uint64_t)rows * kCpuLat * 2ull;
-    const uint64_t h_zf = (uint64_t)rows * kCpuLat * 4ull;
-    const uint64_t h_ycpu = (uint64_t)rows * kCpuTopK * kCpuLat * 4ull;
+    const uint64_t h_lat = rows * kCpuLat * 2ull;
+    const uint64_t h_zf = rows * kCpuLat * 4ull;
+    const uint64_t h_ycpu = pairs * kCpuLat * 4ull;
     m.pageable_staging = h_lat + h_zf + h_ycpu;
     m.pinned_fixed = h_lat + h_ycpu;  // dedicated pinned copies
     if (mapped_pinned) {
         m.pinned_fixed += 6ull * kCpuTopK * kCpuLat * 4ull + 6ull * kCpuTopK * 4ull;
     }
-    const uint64_t n = (uint64_t)rows * kCpuTopK;  // max jobs per decode batch
+    const uint64_t n = pairs;  // max jobs per batch
     // x1 pointers, a_buf floats, zh_buf floats, int8 activation buffers, item/sort indices.
     const uint64_t per_job = 8ull + kCpuW1Rows * 4ull + kCpuW1Cols * 4ull +
                              3ull * (kCpuW1Cols + kCpuW1Rows) + 2ull * ((kCpuW1Cols + kCpuW1Rows) / 64ull) * 4ull + 128ull;

@@ -49,6 +49,53 @@ inline bool promo_heat_ok(float heat, uint8_t miss_heat) {
     return heat >= kPromoHeatThreshold || (int)miss_heat >= kPromoMissThreshold;
 }
 
+// ---- CPU-assisted prefill admission (strategy B: the least-loaded non-resident experts go to the CPU) ----
+// Upper bound of CPU-served pairs per layer: the admission is CPU-time bound (~1k pairs), the bound only
+// sizes the staging buffers (h_ycpu / d_ycpu / d_cpidx and the pool's per-job scratch).
+inline constexpr int kCpuPrefillMaxPairs = 2048;
+
+// CPU cost of one expert's whole chain (W1 -> relu^2/clamp -> [FWHT] -> W2) for k routed tokens,
+// measured on the i5-12450H (2.5.3 microbench, 8 threads, grouped by expert, batched submission),
+// with 1.15x for concurrent H2D contention and 8/7 because the host thread does not join the pool
+// during a prefill layer.
+struct CpuExpertCost {
+    double fixed_us = 0;
+    double per_pair_us = 0;
+    double of(int k) const { return fixed_us + per_pair_us * (double)k; }
+};
+inline CpuExpertCost cpu_expert_cost(int c1, int c2) {
+    if (c1 == 9 || c2 == 9) return {20.0, 96.0};  // MXFP4 side: 85.5 us at k=1, 1480 at k=20
+    return {100.0, 62.0};                         // S3_K / E8P: 120.6 us at k=1, 1011 at k=20
+}
+
+struct PrefillCpuPlan {
+    int admitted = 0;        // experts
+    int admitted_pairs = 0;  // CPU jobs (bounds the staging buffers)
+    double copy_us = 0;      // copies left on the GPU path
+    double cpu_us = 0;       // predicted CPU chain time
+};
+
+// pair_counts / costs are sorted by ascending pair count. The CPU chain runs beside the copy
+// engine, so a layer ends when the longer of the two paths does: admit while
+// max(copies, CPU) does not grow (each admitted expert removes one slab copy).
+inline PrefillCpuPlan plan_prefill_cpu(const int* pair_counts, const CpuExpertCost* costs, int n,
+                                       double copy_us_per_expert, int max_admitted, int max_pairs) {
+    PrefillCpuPlan p;
+    p.copy_us = copy_us_per_expert * (double)n;
+    const int lim = std::min(n, max_admitted);
+    for (int i = 0; i < lim; ++i) {
+        if (p.admitted_pairs + pair_counts[i] > max_pairs) break;
+        const double nc = p.copy_us - copy_us_per_expert;
+        const double nu = p.cpu_us + costs[i].of(pair_counts[i]);
+        if (std::max(nc, nu) > std::max(p.copy_us, p.cpu_us)) break;
+        p.copy_us = nc;
+        p.cpu_us = nu;
+        p.admitted = i + 1;
+        p.admitted_pairs += pair_counts[i];
+    }
+    return p;
+}
+
 // Pending background-promotion bookkeeping, one entry per MoE layer.
 // A layer's promotion event is waited once before its table is rebuilt/used again; retiring after a
 // stream/device synchronization counts those promotions as completed too.
