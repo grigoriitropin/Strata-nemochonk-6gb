@@ -261,3 +261,25 @@ target_include_directories(ncx_cpu_expert_test PRIVATE ${CMAKE_CURRENT_SOURCE_DI
 target_link_libraries(ncx_cpu_expert_test PRIVATE ncx_cpuexp ncx_zstd CUDA::cudart)
 target_compile_options(ncx_cpu_expert_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
                        $<$<COMPILE_LANGUAGE:CXX>:-O2>)
+
+# differential test of the grouped INT8 expert kernels against the frozen pre-optimisation implementation
+# (takes a .strata pack, so it is not a CTest case: run it by hand on a real pack). NVIDIA-only, and only
+# for sm_80+: the reference uses mma.sync s8 m16n8k32 and the MXFP4 PRMT decode.
+if(NOT NEMOCHONK_HIP)
+  set(_ncx_diff_archs "")
+  foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
+    string(REGEX MATCH "^[0-9]+" _n "${_a}")
+    if(_n GREATER_EQUAL 80)
+      list(APPEND _ncx_diff_archs "${_a}")
+    endif()
+  endforeach()
+  if(_ncx_diff_archs)
+    add_executable(ncx_expert_gpu_diff_test ncx/ncx_expert_gpu_diff_test.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp)
+    set_target_properties(ncx_expert_gpu_diff_test PROPERTIES CUDA_ARCHITECTURES "${_ncx_diff_archs}")
+    target_include_directories(ncx_expert_gpu_diff_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(ncx_expert_gpu_diff_test PRIVATE ncx_zstd CUDA::cudart)
+    target_compile_options(ncx_expert_gpu_diff_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>)
+  else()
+    message(STATUS "ncx_expert_gpu_diff_test: skipped (no CUDA architecture >= 80 in ${CMAKE_CUDA_ARCHITECTURES})")
+  endif()
+endif()

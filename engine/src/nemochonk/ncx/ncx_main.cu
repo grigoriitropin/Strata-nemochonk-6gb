@@ -5200,8 +5200,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         xs.z = d_latent;
         CK(cudaEventRecord(ev_ids, st));  // the host waits for the ids on this event, not for the whole stream: the early expert launch below is queued behind it
         if (pp.early) {  // the experts that are in the pool right now run straight away, from the device-side table; the pairs of absent experts are skipped by the kernels
+            prof_begin_span(PT_MOE_COMPUTE, 0);  // the resident experts' compute is part of the MoE compute of the step, not of the miss path
             ncx::set_expert_rows(T);
             ncx::launch_expert_pairs(d_tab_all + (size_t)l.moe_slot * NEXP, d_topk_ids, nullptr, P, TOPK, CLAMP, d_e8p, xs, st);
+            prof_end_span(PT_MOE_COMPUTE, 0);
         }
         if (phase == 1) return;  // request only: the host waits for the ids in phase 3, after the mixer and the shared expert are queued
         if (phase == 4) {  // optimistic first half (ov path): the combine is queued as if no expert missed; the host checks the ids in phase 5 and only a layer with a miss repeats it
