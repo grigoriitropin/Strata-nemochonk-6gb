@@ -64,7 +64,7 @@ struct CpuExpertCost {
     double of(int k) const { return fixed_us + per_pair_us * (double)k; }
 };
 inline CpuExpertCost cpu_expert_cost(int c1, int c2) {
-    if (c1 == 9 || c2 == 9) return {20.0, 96.0};  // MXFP4 side: 85.5 us at k=1, 1480 at k=20
+    if (c1 == 9 || c2 == 9 || c1 == 10 || c2 == 11) return {20.0, 96.0};  // MXFP4 side: 85.5 us at k=1, 1480 at k=20
     return {100.0, 62.0};                         // S3_K / E8P: 120.6 us at k=1, 1011 at k=20
 }
 

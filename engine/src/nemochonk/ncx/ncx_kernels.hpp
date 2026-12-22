@@ -42,11 +42,13 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st);
 void launch_expert_combine(const float* y, const float* wts, int T, int K10, __nv_bfloat16* z_out, cudaStream_t st);
 void launch_relayout_s8(const uint8_t* raw, size_t nsb, int8_t* q, float* sc, cudaStream_t st);
+void launch_unpack_w1_r1d2_u64(const uint64_t* packed, uint64_t* out, int rows, cudaStream_t st);
+void launch_unpack_w2_r1d2_scales(const uint8_t* packed, uint8_t* out, cudaStream_t st);
 void launch_xprep(const __nv_bfloat16* x, int M, int K, bool fwht, float* xh, cudaStream_t st);
 void launch_xprep_act(const __nv_bfloat16* x, int M, int K, bool fwht, float cs, float* xh, cudaStream_t st);
 void launch_gemv_q8_bf16(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st);
 void launch_gemv_q8_f32(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, float* y, cudaStream_t st);
-// Trunk linears kept in their signed 5/6-bit packed superblocks (no BF16 expansion): GEMV from the raw S5_K/S6_K
+// Trunk linears kept in their signed 4/5/6-bit packed superblocks (no BF16 expansion): GEMV from the raw S4_K/S5_K/S6_K
 // weights with the activation already prepared by launch_xprep / launch_xprep_act (FWHT128 / relu^2 applied).
 void launch_gemv_packed_bf16(int code, const uint8_t* raw, const float* xh, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st);
 void launch_gemv_packed_f32(int code, const uint8_t* raw, const float* xh, int M, int N, int K, float* y, cudaStream_t st);

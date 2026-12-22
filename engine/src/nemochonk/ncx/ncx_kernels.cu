@@ -643,7 +643,7 @@ __device__ __forceinline__ uint32_t packed_u32_le(const uint8_t* p) {
 }
 template <int CODE, typename OutT>
 __global__ void k_gemv_packed(const uint8_t* __restrict__ raw, const float* __restrict__ xh, int M, int N, int K, OutT* __restrict__ y) {
-    constexpr int SB = (CODE == DC_S5) ? 166 : 198;
+    constexpr int SB = (CODE == DC_S4) ? 134 : (CODE == DC_S5) ? 166 : 198;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + warp;
     if (row >= N) return;
@@ -658,7 +658,13 @@ __global__ void k_gemv_packed(const uint8_t* __restrict__ raw, const float* __re
         const float eff = D * ((float)sb[2 + (lane >> 3)] * (1.0f / 255.0f));
         const uint32_t lo = packed_u32_le(sb + 6 + 4 * lane);
         float w[8];
-        if constexpr (CODE == DC_S5) {
+        if constexpr (CODE == DC_S4) {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int q = (int)((lo >> (4 * k)) & 0xFu);
+                w[k] = (float)q - 7.5f;
+            }
+        } else if constexpr (CODE == DC_S5) {
             const uint32_t hi = (uint32_t)sb[134 + lane];
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
@@ -699,9 +705,67 @@ __global__ void k_gemv_packed(const uint8_t* __restrict__ raw, const float* __re
 template <typename OutT>
 static void gemv_packed_dispatch(int code, const uint8_t* raw, const float* xh, int M, int N, int K, OutT* y, cudaStream_t st) {
     const dim3 grid((N + 7) / 8);
-    if (code == DC_S5) k_gemv_packed<DC_S5, OutT><<<grid, 256, 0, st>>>(raw, xh, M, N, K, y);
+    if (code == DC_S4) k_gemv_packed<DC_S4, OutT><<<grid, 256, 0, st>>>(raw, xh, M, N, K, y);
+    else if (code == DC_S5) k_gemv_packed<DC_S5, OutT><<<grid, 256, 0, st>>>(raw, xh, M, N, K, y);
     else if (code == DC_S6) k_gemv_packed<DC_S6, OutT><<<grid, 256, 0, st>>>(raw, xh, M, N, K, y);
     else { std::fprintf(stderr, "gemv_packed: unsupported codec %d\n", code); std::abort(); }
+}
+
+__device__ __forceinline__ uint64_t r1d2_expand16(uint64_t x) {
+    return ((x & 0x0003ULL) <<  0) | ((x & 0x000CULL) <<  6) |
+           ((x & 0x0030ULL) << 12) | ((x & 0x00C0ULL) << 18) |
+           ((x & 0x0300ULL) << 24) | ((x & 0x0C00ULL) << 30) |
+           ((x & 0x3000ULL) << 36) | ((x & 0xC000ULL) << 42);
+}
+
+__global__ void k_unpack_w1_r1d2_u64(const uint64_t* __restrict__ p, uint64_t* __restrict__ out, int rows) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const uint64_t w = p[r];
+    const uint64_t base = (w & 0xFFu) * 0x0101010101010101ULL;
+    const uint64_t d = w >> 8;
+    out[r * 3 + 0] = base + r1d2_expand16(d & 0xFFFFu);
+    out[r * 3 + 1] = base + r1d2_expand16((d >> 16) & 0xFFFFu);
+    out[r * 3 + 2] = base + r1d2_expand16((d >> 32) & 0xFFFFu);
+}
+
+void launch_unpack_w1_r1d2_u64(const uint64_t* packed, uint64_t* out, int rows, cudaStream_t st) {
+    if (rows <= 0) return;
+    k_unpack_w1_r1d2_u64<<<(rows + 255) / 256, 256, 0, st>>>(packed, out, rows);
+}
+
+// W2 MXFP4_W2_R1D2 scales [768, 128] UE8M0: uint32 n_exc, 768 row minima, 768 x 32 B 2-bit deltas,
+// then n_exc little-endian words (flat scale index << 8 | value). One block expands the rows in
+// shared order, then applies the exception overwrites after a barrier.
+__global__ void k_unpack_w2_r1d2_scales(const uint8_t* __restrict__ packed, uint8_t* __restrict__ out) {
+    const int tid = threadIdx.x;
+    uint32_t n_exc = 0;
+    std::memcpy(&n_exc, packed, 4);
+    if (tid < 768) {
+        const uint8_t base = packed[4 + tid];
+        const uint8_t* rp = packed + 4 + 768 + tid * 32;
+        uint8_t* op = out + tid * 128;
+        #pragma unroll
+        for (int b = 0; b < 32; ++b) {
+            const uint8_t v = rp[b];
+            op[4 * b + 0] = (uint8_t)(base + (v & 3u));
+            op[4 * b + 1] = (uint8_t)(base + ((v >> 2) & 3u));
+            op[4 * b + 2] = (uint8_t)(base + ((v >> 4) & 3u));
+            op[4 * b + 3] = (uint8_t)(base + (v >> 6));
+        }
+    }
+    __syncthreads();
+    const uint32_t* exc = reinterpret_cast<const uint32_t*>(packed + 4 + 768 + 768 * 32);
+    for (uint32_t i = (uint32_t)tid; i < n_exc; i += blockDim.x) {
+        uint32_t w = 0;
+        std::memcpy(&w, exc + i, 4);
+        const uint32_t idx = w >> 8;
+        if (idx < 768u * 128u) out[idx] = (uint8_t)(w & 0xFFu);
+    }
+}
+
+void launch_unpack_w2_r1d2_scales(const uint8_t* packed, uint8_t* out, cudaStream_t st) {
+    k_unpack_w2_r1d2_scales<<<1, 768, 0, st>>>(packed, out);
 }
 void launch_gemv_packed_bf16(int code, const uint8_t* raw, const float* xh, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st) {
     gemv_packed_dispatch<__nv_bfloat16>(code, raw, xh, M, N, K, y, st);

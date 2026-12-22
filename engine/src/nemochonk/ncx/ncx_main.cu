@@ -1073,6 +1073,22 @@ struct Layer {
 
 // routed-expert storage: either every slab resident in one exact copy of Section 4 (FULL), or a slot pool in VRAM
 // fed from pinned host RAM / ordinary pageable host RAM / the mmap'd pack (POOL) with a non-evicting scratch region for prefill batches
+static constexpr uint32_t kW1MxData = 4096u * 384u;
+static constexpr uint32_t kW1R1d2Bytes = 4096u * 8u;
+static constexpr uint32_t kW1MxBytes = 4096u * (384u + 24u);
+static constexpr uint32_t kW1R1d2W2Off = kW1MxData + kW1R1d2Bytes;
+static constexpr uint32_t kW2MxData = 768u * 2048u;
+static constexpr uint32_t kW2MxScales = 768u * 128u;
+static constexpr uint32_t kW2MxBytes = kW2MxData + kW2MxScales;
+static constexpr uint32_t kW2R1d2FixedBytes = 4u + 768u + 768u * 32u;
+static constexpr uint32_t kW2R1d2MaxBytes = kW2R1d2FixedBytes + 4u * kW2MxScales;
+static_assert(kW2MxBytes == kW1MxBytes, "both MXFP4 expert matrices expand to the same slot size");
+static inline uint32_t gpu_slab_bytes(const ncx::Expert& x) {
+    const uint32_t w1 = x.c1 == ncx::C_MXFP4_R1D2 ? kW1MxBytes : x.w2off;
+    const uint32_t w2 = x.c2 == ncx::C_MXFP4_W2_R1D2 ? kW2MxBytes : (x.bytes - x.w2off);
+    return w1 + w2;
+}
+
 struct Tier {
     bool full = true;
     uint8_t* d_pool = nullptr;
@@ -1113,6 +1129,8 @@ struct Tier {
     std::vector<uint8_t> miss_heat;  // consecutive CPU-served misses per expert (promotion into VRAM at cpu_admit / async promotion)
     static constexpr int NSTAGE = ncx::rambudget::StagingRingState::kSlots;  // pinned staging ring for pageable-RAM and PACK slabs
     uint8_t* h_stage = nullptr;
+    uint64_t* d_r1d2_stage[2] = {nullptr, nullptr};  // 32 KiB per stream (st vs copy stream) for W1 MXFP4_R1D2 unpack
+    uint8_t* d_w2_r1d2_stage[2] = {nullptr, nullptr};  // W2 MXFP4_W2_R1D2 compressed scale blob per stream
     bool stage_unavailable = false;   // allocation/setup failed or host budget disallowed: synchronous source-home copies
     cudaEvent_t stage_ev[NSTAGE] = {};
     ncx::rambudget::StagingRingState stage_ring;
@@ -1128,7 +1146,7 @@ public:
         uint8_t* dst = nullptr;
         uint64_t off = 0;
         size_t bytes = 0;
-        int home = 0, slot = 0, stage = 0;
+        int home = 0, slot = 0, stage = 0, g = -1;
         bool done = false, ok = false;
     };
     explicit PPReadPool(int workers) {
@@ -1417,6 +1435,18 @@ struct Engine {
     size_t bytes_trunk = 0, bytes_experts = 0, bytes_state = 0;
     int pos = 0;
     std::string taps_dir;
+    std::string calib_out;
+    bool calib_trunk = false;
+    std::vector<int> calib_layers;
+    int calib_max_trunk_rows = 4096;
+    std::unordered_map<std::string, int> calib_trunk_written;
+    bool calib_error = false;
+    bool calib_layer_on(int lid) const {
+        if (calib_layers.empty()) return true;
+        for (int x : calib_layers) if (x == lid) return true;
+        return false;
+    }
+    void calib_dump_raw(const std::string& name, const void* d_ptr, size_t nbytes, bool is_trunk = false, int nrows = 0);
 
     // scratch
     float* d_streams = nullptr;
@@ -2303,8 +2333,9 @@ struct Engine {
                 CK(cudaStreamSynchronize(st));
             }
             CK(cudaFree(stage));
-        } else if ((t->code == ncx::C_S5_K || t->code == ncx::C_S6_K) && (K % 256) == 0) {
-            const uint64_t want = (uint64_t)(N * K / 256) * (t->code == ncx::C_S5_K ? 166u : 198u);
+        } else if ((t->code == ncx::C_S4_K || t->code == ncx::C_S5_K || t->code == ncx::C_S6_K) && (K % 256) == 0) {
+            const uint64_t sbb = t->code == ncx::C_S4_K ? 134u : (t->code == ncx::C_S5_K ? 166u : 198u);
+            const uint64_t want = (uint64_t)(N * K / 256) * sbb;
             if (t->bytes != want) {
                 std::fprintf(stderr, "tensor %s: packed bytes %llu, expected %llu\n", name.c_str(), (unsigned long long)t->bytes, (unsigned long long)want);
                 std::exit(3);
@@ -2539,6 +2570,7 @@ struct Engine {
     void rebuild_pool_tables();
     void run_moe_pool(Layer& l, int T, int phase = 0);  // phase 0: all at once; 1: request the router ids, 3: classify + start the copies, 2: finish (decode copy overlap)
     void fetch_expert(int g, int slot, cudaStream_t s = nullptr);
+    void upload_expert_slab(const ncx::Expert& x, uint8_t* dst, const uint8_t* src, cudaStream_t cs);
     void fetch_experts_batch_pinned(const int* experts, int count, const int* slots, cudaStream_t cs);
     void fetch_prefill_readahead(const int* experts, int count, int base_g, int slot0);
     void reset_expert_counters();
@@ -2956,7 +2988,7 @@ bool Engine::build_mem_estimate(bool kv_is_elastic, bool pp_supported, MemEstima
             add_trunk((nk / 64ull) * 4ull);
             e.has_int8_trunk = true;
             quantized = true;
-        } else if ((t->code == ncx::C_S5_K || t->code == ncx::C_S6_K) && (K % 256) == 0) {
+        } else if ((t->code == ncx::C_S4_K || t->code == ncx::C_S5_K || t->code == ncx::C_S6_K) && (K % 256) == 0) {
             add_trunk((uint64_t)t->bytes);
             quantized = true;
         } else {
@@ -3145,7 +3177,7 @@ bool Engine::build_mem_estimate(bool kv_is_elastic, bool pp_supported, MemEstima
     e.total_experts = pack.experts.size();
     e.n4 = pack.sec_len[4];
     uint32_t max_slab = 0;
-    for (const auto& x : pack.experts) max_slab = std::max(max_slab, x.bytes);
+    for (const auto& x : pack.experts) max_slab = std::max(max_slab, gpu_slab_bytes(x));
     e.max_slab = max_slab;
     e.expert_table = (uint64_t)e.total_experts * sizeof(ncx::ExpDesc);
     e.order.resize(e.total_experts);
@@ -3292,7 +3324,7 @@ Engine::Plan Engine::make_plan(uint64_t budget_total_bytes, uint64_t used_now_by
         uint64_t off = 0;
         int nh_new = 0;
         for (int g : e.order) {
-            const uint32_t b = pack.experts[(size_t)g].bytes;
+            const uint32_t b = gpu_slab_bytes(pack.experts[(size_t)g]);
             if (off + b > hot_bytes) break;
             off += b;
             ++nh_new;
@@ -4005,7 +4037,7 @@ void Engine::setup_experts() {
     const size_t avail = budget_total > used_now + reserve + kRuntimeLoadReserve + kv_init
         ? budget_total - used_now - reserve - kRuntimeLoadReserve - kv_init : 0;
     uint32_t max_slab = 0;
-    for (auto& x : pack.experts) max_slab = std::max(max_slab, x.bytes);
+    for (auto& x : pack.experts) max_slab = std::max(max_slab, gpu_slab_bytes(x));
     tier.slot_bytes = max_slab;
     tier.full = (n4 + (uint64_t)total_experts * sizeof(ncx::ExpDesc) <= avail);
     const uint64_t bank_total = all_expert_bytes();
@@ -4025,20 +4057,26 @@ void Engine::setup_experts() {
         // checkpoint experts (stage3_qat_summary.mxfp4_slabs_bit_exact_untouched) and the pack's Python reference
         // never applies FWHT to them: only the S*_K / S2_E8P sides are rotated.
         uint16_t fl = x.flags;
-        if (x.c1 == ncx::C_MXFP4) fl &= (uint16_t)~1u;
-        if (x.c2 == ncx::C_MXFP4) fl &= (uint16_t)~2u;
+        if (x.c1 == ncx::C_MXFP4 || x.c1 == ncx::C_MXFP4_R1D2) fl &= (uint16_t)~1u;
+        if (x.c2 == ncx::C_MXFP4 || x.c2 == ncx::C_MXFP4_W2_R1D2) fl &= (uint16_t)~2u;
         return fl;
     };
     for (size_t i = 0; i < total_experts; ++i) {
         const ncx::Expert& x = pack.experts[i];
         tab[i].base = nullptr;
-        tab[i].w2off = x.w2off;
-        tab[i].c1 = x.c1;
-        tab[i].c2 = x.c2;
+        tab[i].w2off = x.c1 == ncx::C_MXFP4_R1D2 ? kW1MxBytes : x.w2off;
+        tab[i].c1 = x.c1 == ncx::C_MXFP4_R1D2 ? (uint8_t)ncx::C_MXFP4 : x.c1;
+        tab[i].c2 = x.c2 == ncx::C_MXFP4_W2_R1D2 ? (uint8_t)ncx::C_MXFP4 : x.c2;
         tab[i].flags = fix_flags(x);
     }
     h_tab_meta = tab;
     if (tier.full) {
+        for (const auto& x : pack.experts) {
+            if (x.c1 == ncx::C_MXFP4_R1D2 || x.c2 == ncx::C_MXFP4_W2_R1D2) {
+                std::fprintf(stderr, "tier.full does not yet support compressed MXFP4 slabs\n");
+                std::exit(3);
+            }
+        }
         planned_bytes = used_now + n4 + kv_init;
         d_sec4 = dalloc<uint8_t>((size_t)n4, &bytes_experts);
         // sequential large pread() into pinned buffers by 4 threads, each with its own stream (disk read overlaps the copy)
@@ -4188,7 +4226,7 @@ void Engine::setup_experts() {
         size_t off = 0;
         int nh = 0;
         for (int g : order) {
-            const uint32_t b = pack.experts[(size_t)g].bytes;
+            const uint32_t b = gpu_slab_bytes(pack.experts[(size_t)g]);
             if (off + b > hot_bytes) break;
             tier.slot_off.push_back(off);
             tier.slot_cap.push_back(b);
@@ -4427,11 +4465,12 @@ void Engine::setup_experts() {
                         bytes = 0;
                         for (int k = 0; k < NJ; ++k) {
                             const int g = pick[(size_t)((rep * NJ + k) % (int)pick.size())];
+                            const ncx::Expert& xg = pack.experts[(size_t)g];
                             ncx::NcxCpuExpertJob j;
                             j.slab = cpu_slab_ptr(g);
-                            j.w2off = h_tab_meta[(size_t)g].w2off;
-                            j.c1 = h_tab_meta[(size_t)g].c1;
-                            j.c2 = h_tab_meta[(size_t)g].c2;
+                            j.w2off = xg.w2off;
+                            j.c1 = xg.c1;
+                            j.c2 = xg.c2;
                             j.flags = h_tab_meta[(size_t)g].flags;
                             j.z = zt.data() + (size_t)k * LAT;
                             j.zh = nullptr;
@@ -4471,11 +4510,12 @@ void Engine::setup_experts() {
                     bytes = 0;
                     for (int k = 0; k < NJ; ++k) {
                         const int g = pick[(size_t)((rep * NJ + k) % (int)pick.size())];
+                        const ncx::Expert& xg = pack.experts[(size_t)g];
                         ncx::NcxCpuExpertJob j;
                         j.slab = cpu_slab_ptr(g);
-                        j.w2off = h_tab_meta[(size_t)g].w2off;
-                        j.c1 = h_tab_meta[(size_t)g].c1;
-                        j.c2 = h_tab_meta[(size_t)g].c2;
+                        j.w2off = xg.w2off;
+                        j.c1 = xg.c1;
+                        j.c2 = xg.c2;
                         j.flags = h_tab_meta[(size_t)g].flags;
                         j.z = zt.data() + (size_t)k * LAT;
                         j.zh = nullptr;
@@ -4721,7 +4761,7 @@ int Engine::pp_begin(int n_tokens, int tmax, int max_forward_tokens) {
     // the hot pool, bounded by the tokens that can actually be run in one forward call (checkpoints in
     // serve cut the call). Chunks are tmax rows; forward() handles a final partial chunk.
     const int span = max_forward_tokens > 0 ? std::min(n_tokens, max_forward_tokens) : n_tokens;
-    if (super_prefill && !super_S && tmax == Tmax && span > tmax && !tier.full && !peer && taps_dir.empty() && !std::getenv("NCX_PP_CHUNK")) {
+    if (super_prefill && !super_S && tmax == Tmax && span > tmax && !tier.full && !peer && taps_dir.empty() && calib_out.empty() && !std::getenv("NCX_PP_CHUNK")) {
         const int want = std::min(8, (span + tmax - 1) / tmax);
         for (int S = want; S >= 2; --S) {
             if (super_alloc(S, tmax) >= 2) {
@@ -4949,6 +4989,45 @@ void Engine::reset_expert_counters() {
     t.cpu_wait_s = t.cpu_batch_s = 0.0;
 }
 
+void Engine::upload_expert_slab(const ncx::Expert& x, uint8_t* dst, const uint8_t* src, cudaStream_t cs) {
+    const bool w1c = (x.c1 == ncx::C_MXFP4_R1D2);
+    const bool w2c = (x.c2 == ncx::C_MXFP4_W2_R1D2);
+    if (!w1c && !w2c) {
+        CK(cudaMemcpyAsync(dst, src, x.bytes, cudaMemcpyHostToDevice, cs));
+        return;
+    }
+    const uint32_t gpu_w2off = w1c ? kW1MxBytes : x.w2off;
+    if (w1c) {
+        const int si_st = (cs == st) ? 0 : 1;
+        if (!tier.d_r1d2_stage[si_st]) CK(cudaMalloc(&tier.d_r1d2_stage[si_st], kW1R1d2Bytes));
+        CK(cudaMemcpyAsync(dst, src, kW1MxData, cudaMemcpyHostToDevice, cs));
+        CK(cudaMemcpyAsync(tier.d_r1d2_stage[si_st], src + kW1MxData, kW1R1d2Bytes, cudaMemcpyHostToDevice, cs));
+        ncx::launch_unpack_w1_r1d2_u64(tier.d_r1d2_stage[si_st], reinterpret_cast<uint64_t*>(dst + kW1MxData), 4096, cs);
+    } else {
+        CK(cudaMemcpyAsync(dst, src, x.w2off, cudaMemcpyHostToDevice, cs));
+    }
+    if (w2c) {
+        const int si_st = (cs == st) ? 0 : 1;
+        const uint8_t* sp = src + x.w2off;
+        const uint8_t* sblob = sp + kW2MxData;
+        uint32_t n_exc = 0;
+        std::memcpy(&n_exc, sblob, 4);
+        const size_t blob_len = (size_t)kW2R1d2FixedBytes + 4u * (size_t)n_exc;
+        if (n_exc > kW2MxScales || blob_len > kW2R1d2MaxBytes ||
+            (uint64_t)x.w2off + kW2MxData + blob_len > x.bytes) {
+            std::fprintf(stderr, "invalid MXFP4_W2_R1D2 slab extent\n");
+            std::exit(3);
+        }
+        if (!tier.d_w2_r1d2_stage[si_st]) CK(cudaMalloc(&tier.d_w2_r1d2_stage[si_st], kW2R1d2MaxBytes));
+        CK(cudaMemcpyAsync(dst + gpu_w2off, sp, kW2MxData, cudaMemcpyHostToDevice, cs));
+        CK(cudaMemcpyAsync(tier.d_w2_r1d2_stage[si_st], sblob, blob_len, cudaMemcpyHostToDevice, cs));
+        ncx::launch_unpack_w2_r1d2_scales(tier.d_w2_r1d2_stage[si_st], dst + gpu_w2off + kW2MxData, cs);
+    } else {
+        const size_t w2b = (size_t)x.bytes - x.w2off;
+        CK(cudaMemcpyAsync(dst + gpu_w2off, src + x.w2off, w2b, cudaMemcpyHostToDevice, cs));
+    }
+}
+
 void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
     if (!cs) cs = st;
     const ncx::Expert& x = pack.experts[(size_t)g];
@@ -4962,7 +5041,7 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
     };
     if (home == HOME_PINNED) {
         const uint8_t* src = tier.h_pin + tier.pin_off[(size_t)g];
-        CK(cudaMemcpyAsync(dst, src, x.bytes, cudaMemcpyHostToDevice, cs));
+        upload_expert_slab(x, dst, src, cs);
         note(x.bytes);
         return;
     }
@@ -4975,7 +5054,8 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
     if (path == ncx::rambudget::TransferPath::SyncFallback) {
         const uint8_t* src = home == HOME_PAGEABLE ? tier.h_pageable.get() + tier.pageable_off[(size_t)g]
                                                    : pack.map + x.off;
-        CK(cudaMemcpy(dst, src, x.bytes, cudaMemcpyHostToDevice));
+        upload_expert_slab(x, dst, src, cs);
+        CK(cudaStreamSynchronize(cs));
         note(x.bytes);
         return;
     }
@@ -4988,7 +5068,7 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
     uint8_t* hb = tier.h_stage + (size_t)si * tier.slot_bytes;
     if (home == HOME_PAGEABLE) std::memcpy(hb, tier.h_pageable.get() + tier.pageable_off[(size_t)g], x.bytes);
     else if (!pack.pread_all(hb, x.off, x.bytes)) { std::fprintf(stderr, "expert read failed\n"); std::exit(8); }
-    CK(cudaMemcpyAsync(dst, hb, x.bytes, cudaMemcpyHostToDevice, cs));
+    upload_expert_slab(x, dst, hb, cs);
     CK(cudaEventRecord(tier.stage_ev[si], cs));
     tier.stage_ring.mark_submitted(si);
     ++tier.stage_copies;
@@ -5009,7 +5089,7 @@ void Engine::fetch_experts_batch_pinned(const int* experts, int count, const int
     for (int i = 0; i < count; ++i) {
         const int g = experts[i];
         const ncx::Expert& x = pack.experts[(size_t)g];
-        if (source_home(g) != HOME_PINNED) {
+        if (source_home(g) != HOME_PINNED || x.c1 == ncx::C_MXFP4_R1D2 || x.c2 == ncx::C_MXFP4_W2_R1D2) {
             fetch_expert(g, slots[i], cs);
             continue;
         }
@@ -5094,7 +5174,8 @@ void Engine::fetch_prefill_readahead(const int* experts, int count, int base_g, 
         --outstanding;
         if (!ok) return false;
         if (!enqueue) return true;
-        CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)j.slot], j.dst, j.bytes, cudaMemcpyHostToDevice, cs));
+        uint8_t* dst = tier.d_pool + tier.slot_off[(size_t)j.slot];
+        upload_expert_slab(pack.experts[(size_t)j.g], dst, j.dst, cs);
         CK(cudaEventRecord(tier.stage_ev[j.stage], cs));
         tier.stage_ring.mark_submitted(j.stage);
         note_enqueued(j);
@@ -5119,6 +5200,7 @@ void Engine::fetch_prefill_readahead(const int* experts, int count, int base_g, 
         j.home = (int)home;
         j.slot = slot;
         j.stage = si;
+        j.g = g;
         j.dst = tier.h_stage + (size_t)si * tier.slot_bytes;
         j.bytes = x.bytes;
         if (home == HOME_PACK) {
@@ -5156,7 +5238,7 @@ int Engine::pick_victim(const std::vector<char>& protect, bool hot_region, uint3
 int Engine::pick_victim_heat(const std::vector<char>& protect, uint32_t need) {
     return ncx::poolpolicy::pick_victim_heat(
         tier.nhot, tier.slot_cap, tier.slot_g, tier.last, protect, slot_promo_gen, promo_gen,
-        tier.heat, [&](size_t g) { return pack.experts[g].bytes; }, need);
+        tier.heat, [&](size_t g) { return gpu_slab_bytes(pack.experts[g]); }, need);
 }
 
 void Engine::wait_promo_for_layer(int layer) {
@@ -5190,7 +5272,7 @@ void Engine::enqueue_async_promos(Layer& l, const std::vector<int>& candidates, 
     const int base_g = l.moe_slot * NEXP;
     const auto plan = ncx::poolpolicy::plan_async_promos(
         candidates, base_g, promo_budget, tier.nhot, tier.res, tier.heat, tier.miss_heat,
-        [&](size_t g) { return pack.experts[g].bytes; }, tier.slot_cap, tier.slot_g, tier.last,
+        [&](size_t g) { return gpu_slab_bytes(pack.experts[g]); }, tier.slot_cap, tier.slot_g, tier.last,
         protect, slot_promo_gen, promo_gen, admit_margin);
     tier.promo_skip_heat += (uint64_t)plan.skipped_heat;
     tier.promo_skip_margin += (uint64_t)plan.skipped_margin;
@@ -5491,7 +5573,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         for (int i = 0; i < nc; ++i) {
             const int g = base_g + cand[(size_t)i].second;
             kcnt[(size_t)i] = cand[(size_t)i].first;
-            kcost[(size_t)i] = ncx::poolpolicy::cpu_expert_cost(h_tab_meta[(size_t)g].c1, h_tab_meta[(size_t)g].c2);
+            kcost[(size_t)i] = ncx::poolpolicy::cpu_expert_cost(pack.experts[(size_t)g].c1, pack.experts[(size_t)g].c2);
             slab_sum += (double)pack.experts[(size_t)g].bytes;
         }
         const double copy_us = (link_gbs > 0 && nc > 0) ? slab_sum / (double)nc / (link_gbs * 1e9) * 1e6 : 260.0;
@@ -5521,7 +5603,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         return ncx::poolpolicy::simulate_hot_fits(
             miss, base_g, tier.nhot, tier.nslots - tier.nhot, tier.slot_cap, tier.slot_g,
             tier.last, tier.clock, tier.heat,
-            [&](size_t g) { return pack.experts[g].bytes; }, prot, slot_promo_gen, promo_gen, pool_heat);
+            [&](size_t g) { return gpu_slab_bytes(pack.experts[g]); }, prot, slot_promo_gen, promo_gen, pool_heat);
     };
     bool missed_scratch = false;
     auto run_group = [&](const std::vector<int>& experts) { pool_group(experts, by_e, base_g, T); };
@@ -5601,9 +5683,9 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             for (int p : by_e[(size_t)e]) {
                 ncx::NcxCpuExpertJob j;
                 j.slab = slab;
-                j.w2off = h_tab_meta[(size_t)g].w2off;
-                j.c1 = h_tab_meta[(size_t)g].c1;
-                j.c2 = h_tab_meta[(size_t)g].c2;
+                j.w2off = x.w2off;
+                j.c1 = x.c1;
+                j.c2 = x.c2;
                 j.flags = h_tab_meta[(size_t)g].flags;
                 j.z = h_zf.data() + (size_t)(p / TOPK) * LAT;
                 j.zh = nullptr;
@@ -5647,14 +5729,14 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         if (!missing.empty()) prof_begin_span(PT_MOE_XFER, 2);
         for (int e : missing) {
             const int g = base_g + e;
-            const uint32_t bytes_g = pack.experts[(size_t)g].bytes;
+            const uint32_t bytes_g = gpu_slab_bytes(pack.experts[(size_t)g]);
             int s = pool_heat ? pick_victim_heat(protect, bytes_g) : pick_victim(protect, true, bytes_g);
             if (pool_heat && s >= 0) {
                 const int gv = tier.slot_g[(size_t)s];
                 const int ss = tier.nhot + (int)pp.tmp_scratch.size();
                 if (gv >= 0 && ss < tier.nslots) {
                     const double dg = ncx::poolpolicy::density(tier.heat[(size_t)g], bytes_g);
-                    const double dv = ncx::poolpolicy::density(tier.heat[(size_t)gv], pack.experts[(size_t)gv].bytes);
+                    const double dv = ncx::poolpolicy::density(tier.heat[(size_t)gv], gpu_slab_bytes(pack.experts[(size_t)gv]));
                     if (dg <= dv * admit_margin) {
                         fetch_expert(g, ss, stc);
                         tier.res[(size_t)g] = ss;
@@ -5766,7 +5848,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         while (i < missing.size() && (int)grp.size() < cap) {
             const int e = missing[i++];
             const int g = base_g + e;
-            const uint32_t bytes_g = pack.experts[(size_t)g].bytes;
+            const uint32_t bytes_g = gpu_slab_bytes(pack.experts[(size_t)g]);
             int s = (hot && pool_heat) ? pick_victim_heat(protect, bytes_g) : pick_victim(protect, hot, bytes_g);
             if (s < 0) {
                 if (hot) {
@@ -5792,7 +5874,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 const int ss = tier.nhot + (int)tmp_sc.size();
                 if (gv >= 0 && ss < tier.nslots) {
                     const double dg = ncx::poolpolicy::density(tier.heat[(size_t)g], bytes_g);
-                    const double dv = ncx::poolpolicy::density(tier.heat[(size_t)gv], pack.experts[(size_t)gv].bytes);
+                    const double dv = ncx::poolpolicy::density(tier.heat[(size_t)gv], gpu_slab_bytes(pack.experts[(size_t)gv]));
                     if (dg <= dv * admit_margin) {
                         fetch_expert(g, ss, cc ? stc : st);
                         tier.res[(size_t)g] = ss;
@@ -5910,7 +5992,7 @@ void Engine::run_moe_super(Layer& l, int S, const int* chunk_T) {
         for (int i = 0; i < nc; ++i) {
             const int g = base_g + cand[(size_t)i].second;
             kcnt[(size_t)i] = cand[(size_t)i].first;
-            kcost[(size_t)i] = ncx::poolpolicy::cpu_expert_cost(h_tab_meta[(size_t)g].c1, h_tab_meta[(size_t)g].c2);
+            kcost[(size_t)i] = ncx::poolpolicy::cpu_expert_cost(pack.experts[(size_t)g].c1, pack.experts[(size_t)g].c2);
             slab_sum += (double)pack.experts[(size_t)g].bytes;
         }
         const double copy_us = (link_gbs > 0 && nc > 0) ? slab_sum / (double)nc / (link_gbs * 1e9) * 1e6 : 260.0;
@@ -5957,8 +6039,9 @@ void Engine::run_moe_super(Layer& l, int S, const int* chunk_T) {
                 else ++tier.cpu_calls_pinned;
                 for (int p : by[(size_t)c][(size_t)e]) {
                     ncx::NcxCpuExpertJob j;
-                    j.slab = slab; j.w2off = h_tab_meta[(size_t)g].w2off;
-                    j.c1 = h_tab_meta[(size_t)g].c1; j.c2 = h_tab_meta[(size_t)g].c2; j.flags = h_tab_meta[(size_t)g].flags;
+                    const ncx::Expert& xg = pack.experts[(size_t)g];
+                    j.slab = slab; j.w2off = xg.w2off;
+                    j.c1 = xg.c1; j.c2 = xg.c2; j.flags = h_tab_meta[(size_t)g].flags;
                     j.z = h_zf_sup + ((size_t)c * cap_T + (size_t)(p / TOPK)) * LAT;
                     j.zh = nullptr;
                     j.y = hy + cjobs.size() * LAT;
@@ -6123,9 +6206,41 @@ void Engine::reset() {
     }
 }
 
+void Engine::calib_dump_raw(const std::string& name, const void* d_ptr, size_t nbytes, bool is_trunk, int nrows) {
+    if (calib_out.empty() || nbytes == 0) return;
+    if (is_trunk) {
+        int& w = calib_trunk_written[name];
+        if (calib_max_trunk_rows > 0 && w >= calib_max_trunk_rows) return;
+        if (calib_max_trunk_rows > 0 && nrows > 0 && w + nrows > calib_max_trunk_rows) {
+            const size_t row_b = nbytes / (size_t)nrows;
+            nrows = calib_max_trunk_rows - w;
+            nbytes = (size_t)nrows * row_b;
+        }
+        w += nrows;
+    }
+    static std::vector<uint8_t> buf;
+    if (buf.size() < nbytes) buf.resize(nbytes);
+    CK(cudaStreamSynchronize(st));
+    CK(cudaMemcpy(buf.data(), d_ptr, nbytes, cudaMemcpyDeviceToHost));
+    std::string path = calib_out + "/" + name;
+    FILE* fp = std::fopen(path.c_str(), "ab");
+    if (!fp) { std::fprintf(stderr, "[calib] cannot open %s\n", path.c_str()); calib_error = true; return; }
+    if (std::fwrite(buf.data(), 1, nbytes, fp) != nbytes) {
+        std::fprintf(stderr, "[calib] short write %s\n", path.c_str());
+        calib_error = true;
+    }
+    if (std::fclose(fp) != 0) {
+        std::fprintf(stderr, "[calib] close failed %s\n", path.c_str());
+        calib_error = true;
+    }
+}
+
 void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
     Gdp& g = l.gdp;
     err_mark("g_pre");
+    if (!calib_out.empty() && calib_trunk && calib_layer_on(l.lid)) {
+        calib_dump_raw("gdp_L" + std::to_string(l.lid) + "_x.bin", d_normed, (size_t)T * H * 2, true, T);
+    }
     prof_begin_span(PT_GDP_PROJ, 0);
     qlin(g.w_in, d_normed, T, d_gdp_fused);
     if (g.split_decay) {
@@ -6158,7 +6273,10 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
                         g.dt_bias, g.ssm, pg, g.o_norm, d_gdp_onorm, GDP_HEADS, -1e30f, EPS, st);
         err_mark("g_fused");
         if (skip_wo) return;
-        qlin(g.wo, d_gdp_onorm, T, d_mixer);
+        if (!calib_out.empty() && calib_trunk && calib_layer_on(l.lid)) {
+        calib_dump_raw("gdp_L" + std::to_string(l.lid) + "_wo_x.bin", d_gdp_onorm, (size_t)T * DG * 2, true, T);
+    }
+    qlin(g.wo, d_gdp_onorm, T, d_mixer);
         return;
     }
 #endif
@@ -6181,6 +6299,9 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
     nc_gdp_o_norm_gated(d_gdp_o, pg, g.o_norm, d_gdp_onorm, T, GDP_HEADS, GDP_V, EPS, st);
     err_mark("g_onorm");
     prof_end_span(PT_GDP_ONORM, 0);
+    if (!calib_out.empty() && calib_trunk && calib_layer_on(l.lid)) {
+        calib_dump_raw("gdp_L" + std::to_string(l.lid) + "_wo_x.bin", d_gdp_onorm, (size_t)T * DG * 2, true, T);
+    }
     if (skip_wo) return;
     prof_begin_span(PT_GDP_PROJ, 0);
     qlin(g.wo, d_gdp_onorm, T, d_mixer);
@@ -6284,6 +6405,9 @@ void Engine::qcheck_gather_attention(int p0, int T, const int32_t* d_mask, const
 
 void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     prof_begin_span(PT_DSA_PROJ, 0);
+    if (!calib_out.empty() && calib_trunk) {
+        calib_dump_raw("dsa_S" + std::to_string(d.dsa_idx) + "_wq_x.bin", d_normed, (size_t)T * H * 2, true, T);
+    }
     qlin(d.wq, d_normed, T, d_dsa_q);
     nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, T, ATT_HD, H, st);
     nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, T, ATT_HD, H, st);
@@ -6707,6 +6831,9 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             d.cache_high = upto;
         }
     }
+    if (!calib_out.empty() && calib_trunk) {
+        calib_dump_raw("dsa_S" + std::to_string(d.dsa_idx) + "_wo_x.bin", d_dsa_o, (size_t)T * (ATT_HEADS * ATT_HD) * 2, true, T);
+    }
     if (skip_wo) return;
     qlin(d.wo, d_dsa_o, T, d_mixer);
 }
@@ -6793,7 +6920,13 @@ void Engine::forward(const int* ids, int T) {
     auto shared_early = [&](Layer& l) {
         if (!sh_early_on || fuse_decode_ok(T) || (dbgp & 8)) return;
         nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, false, nullptr);
+        if (!calib_out.empty() && calib_trunk && calib_layer_on(l.lid)) {
+            calib_dump_raw("sh_L" + std::to_string(l.lid) + "_w1_x.bin", d_ffn_in, (size_t)T * H * 2, true, T);
+        }
         qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
+        if (!calib_out.empty() && calib_trunk && calib_layer_on(l.lid)) {
+            calib_dump_raw("sh_L" + std::to_string(l.lid) + "_w2pre_x.bin", d_shared_inter, (size_t)T * IDIM * 2, true, T);
+        }
         qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out);
         sh_early_done = true;
     };
@@ -6917,6 +7050,12 @@ void Engine::forward(const int* ids, int T) {
                 nc_bf16_linear(cb, d_shortcut, l.down, d_latent, T, LAT, H, st);
                 prof_end_span(PT_MOE_DOWN, 0);
             }
+            if (!calib_out.empty() && calib_layer_on(l.lid)) {
+                const std::string pfx = "moe_L" + std::to_string(l.lid);
+                calib_dump_raw(pfx + "_z.bin", d_latent, (size_t)T * LAT * 2);
+                calib_dump_raw(pfx + "_ids.bin", d_topk_ids, (size_t)T * TOPK * 4);
+                calib_dump_raw(pfx + "_wts.bin", d_topk_wts, (size_t)T * TOPK * 4);
+            }
             if (peer) {
                 peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
                 peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
@@ -6966,8 +7105,14 @@ void Engine::forward(const int* ids, int T) {
         if (l.ffn == 1) {
             prof_begin_span(PT_DENSE_FFN, 0);
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, false, nullptr);
+            if (!calib_out.empty() && calib_trunk && calib_layer_on(l.lid)) {
+                calib_dump_raw("dense_L" + std::to_string(l.lid) + "_w1_x.bin", d_ffn_in, (size_t)T * H * 2, true, T);
+            }
             qlin(l.d_w1, d_ffn_in, T, d_dense_inter);
             nc_clamped_relu2_inplace(d_dense_inter, (int64_t)T * 12288, CLAMP, st);
+            if (!calib_out.empty() && calib_trunk && calib_layer_on(l.lid)) {
+                calib_dump_raw("dense_L" + std::to_string(l.lid) + "_w2_x.bin", d_dense_inter, (size_t)T * 12288 * 2, true, T);
+            }
             qlin_write(l.d_w2, d_dense_inter, T, false, l.f_write, l.f_ret, d_ffn_out, nullptr);
             prof_end_span(PT_DENSE_FFN, 0);
         } else if (l.ffn == 2 && sh_early_done) {
@@ -6976,7 +7121,15 @@ void Engine::forward(const int* ids, int T) {
         } else if (l.ffn == 2) {
             prof_begin_span(PT_SHARED_FFN, 0);
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, false, nullptr);
-            if (!(dbgp & 8)) qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
+            if (!(dbgp & 8)) {
+                if (!calib_out.empty() && calib_trunk && calib_layer_on(l.lid)) {
+                    calib_dump_raw("sh_L" + std::to_string(l.lid) + "_w1_x.bin", d_ffn_in, (size_t)T * H * 2, true, T);
+                }
+                qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
+                if (!calib_out.empty() && calib_trunk && calib_layer_on(l.lid)) {
+                    calib_dump_raw("sh_L" + std::to_string(l.lid) + "_w2pre_x.bin", d_shared_inter, (size_t)T * IDIM * 2, true, T);
+                }
+            }
             const bool late_write = defer_pool || peer;  // the routed output is produced after the shared expert: no epilogue fusion
             if (late_write) { if (!(dbgp & 8)) qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out); }
             else qlin_write(l.sh_w2, d_shared_inter, T, true, l.f_write, l.f_ret, d_shared_out, d_routed_out);
@@ -7226,6 +7379,9 @@ void Engine::forward(const int* ids, int T) {
 void Engine::logits(int row0, int n) {
     static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;
     if ((dbg_skip & 2) && n == 1) return;
+    if (!calib_out.empty() && calib_trunk) {
+        calib_dump_raw("lm_head_x.bin", d_final_h + (size_t)row0 * H, (size_t)n * H * 2, true, n);
+    }
     qlin_f32(lm_head, d_final_h + (size_t)row0 * H, n, d_logits);
 }
 
@@ -7368,11 +7524,11 @@ int cmd_codeccheck() {
     CK(cudaSetDevice(0));
     const int N = 7, K = 512, nsb = N * K / 256;
     int bad = 0;
-    for (int code : {ncx::C_S5_K, ncx::C_S6_K}) {
-        const int sb_bytes = (code == ncx::C_S5_K) ? 166 : 198;
+    for (int code : {ncx::C_S4_K, ncx::C_S5_K, ncx::C_S6_K}) {
+        const int sb_bytes = (code == ncx::C_S4_K) ? 134 : (code == ncx::C_S5_K) ? 166 : 198;
         const size_t raw_bytes = (size_t)nsb * sb_bytes;
         std::vector<uint8_t> raw(raw_bytes);
-        uint32_t seed = (code == ncx::C_S5_K) ? 0x12345678u : 0x9abcdef1u;
+        uint32_t seed = (code == ncx::C_S4_K) ? 0x55aa3311u : (code == ncx::C_S5_K) ? 0x12345678u : 0x9abcdef1u;
         auto next = [&]() { seed = seed * 1664525u + 1013904223u; return (uint8_t)(seed >> 24); };
         std::vector<float> wref((size_t)N * K);
         for (int sb = 0; sb < nsb; ++sb) {
@@ -7384,9 +7540,11 @@ int cmd_codeccheck() {
             for (int g = 0; g < 4; ++g) eff[g] = (float)p[2 + g] * (1.0f / 255.0f);
             for (int t = 0; t < 256; ++t) {
                 const int lo = (p[6 + (t >> 1)] >> (4 * (t & 1))) & 0xF;
-                const int hi = (code == ncx::C_S5_K) ? ((p[134 + (t >> 3)] >> (t & 7)) & 1)
-                                                    : ((p[134 + (t >> 2)] >> (2 * (t & 3))) & 3);
-                const float q = (float)(lo | (hi << 4)) - ((code == ncx::C_S5_K) ? 15.5f : 31.5f);
+                const int hi = (code == ncx::C_S4_K) ? 0
+                             : (code == ncx::C_S5_K) ? ((p[134 + (t >> 3)] >> (t & 7)) & 1)
+                                                     : ((p[134 + (t >> 2)] >> (2 * (t & 3))) & 3);
+                const float off = (code == ncx::C_S4_K) ? 7.5f : (code == ncx::C_S5_K) ? 15.5f : 31.5f;
+                const float q = (float)(lo | (hi << 4)) - off;
                 wref[(size_t)sb * 256 + t] = q * eff[t >> 6];
             }
         }
@@ -7487,7 +7645,8 @@ int cmd_codeccheck() {
         if (!std::isfinite(fwht_rel)) finite_vals = false;
         const bool ok = finite_vals && decode_rel < 1e-6 && worst_f32 < 1e-4 && worst_bf16 < 1e-2 && fwht_rel < 1e-4;
         std::printf("code=%s finite=%d decode_rel=%.3e gemv_f32=%.3e gemv_bf16=%.3e xprep_fwht_f32=%.3e %s\n",
-                    code == ncx::C_S5_K ? "S5_K" : "S6_K", finite_vals ? 1 : 0, decode_rel, worst_f32, worst_bf16, fwht_rel, ok ? "OK" : "FAIL");
+                    code == ncx::C_S4_K ? "S4_K" : (code == ncx::C_S5_K ? "S5_K" : "S6_K"),
+                    finite_vals ? 1 : 0, decode_rel, worst_f32, worst_bf16, fwht_rel, ok ? "OK" : "FAIL");
         if (!ok) ++bad;
         cudaFree(d_raw); cudaFree(d_dec); cudaFree(d_xh); cudaFree(d_yf); cudaFree(d_yb); cudaFree(d_xb);
     }
@@ -7536,6 +7695,123 @@ int cmd_codeccheck() {
         std::printf("code=BF16 decode_mismatches=%d split4_mismatches=%d %s\n", mismatches, split_bad, bf_ok ? "OK" : "FAIL");
         if (!bf_ok) ++bad;
         cudaFree(d_in); cudaFree(d_out); cudaFree(d_fused); cudaFree(d_o0); cudaFree(d_o1); cudaFree(d_o2); cudaFree(d_o3);
+    }
+    // Permanent regression test for MXFP4_R1D2: geometry checks, GPU SWAR unpack bit-exactness,
+    // and sentinel-guard verification that unpacking into a gpu_slab_bytes(x) slot never overwrites its neighbor.
+    {
+        const bool geom_ok = ncx::matrix_bytes(ncx::C_MXFP4_R1D2, 4096, 768) == kW1R1d2W2Off &&
+                             ncx::matrix_bytes(ncx::C_MXFP4_R1D2, 768, 4096) == 0;
+        const size_t w2b = 12288u * 102u;
+        const size_t gpu_sz = kW1MxBytes + w2b;
+        const size_t guard_sz = 65536u;
+        std::vector<uint8_t> orig_sc(4096u * 24u), got_sc(4096u * 24u), guard(guard_sz);
+        std::vector<uint64_t> packed(4096u);
+        for (int r = 0; r < 4096; ++r) {
+            const uint8_t base = (uint8_t)(120 + (r & 7));
+            uint64_t w = base;
+            for (int c = 0; c < 24; ++c) {
+                const uint8_t d = (uint8_t)((r * 7 + c * 3) & 3);
+                orig_sc[(size_t)r * 24 + c] = (uint8_t)(base + d);
+                w |= ((uint64_t)d) << (8 + c * 2);
+            }
+            packed[(size_t)r] = w;
+        }
+        uint8_t* d_slot = nullptr;
+        uint64_t* d_stage = nullptr;
+        CK(cudaMalloc(&d_slot, gpu_sz + guard_sz));
+        CK(cudaMalloc(&d_stage, kW1R1d2Bytes));
+        CK(cudaMemset(d_slot, 0xA5, gpu_sz + guard_sz));
+        CK(cudaMemcpy(d_stage, packed.data(), kW1R1d2Bytes, cudaMemcpyHostToDevice));
+        ncx::launch_unpack_w1_r1d2_u64(d_stage, reinterpret_cast<uint64_t*>(d_slot + kW1MxData), 4096, 0);
+        CK(cudaStreamSynchronize(0));
+        CK(cudaMemcpy(got_sc.data(), d_slot + kW1MxData, got_sc.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(guard.data(), d_slot + gpu_sz, guard_sz, cudaMemcpyDeviceToHost));
+        int sc_bad = 0, guard_bad = 0;
+        for (size_t i = 0; i < orig_sc.size(); ++i) sc_bad += (orig_sc[i] != got_sc[i]);
+        for (size_t i = 0; i < guard_sz; ++i) guard_bad += (guard[i] != 0xA5u);
+        const bool r1d2_ok = geom_ok && sc_bad == 0 && guard_bad == 0;
+        std::printf("code=MXFP4_R1D2 geom=%d scale_mismatches=%d guard_mismatches=%d %s\n",
+                    geom_ok ? 1 : 0, sc_bad, guard_bad, r1d2_ok ? "OK" : "FAIL");
+        if (!r1d2_ok) ++bad;
+        cudaFree(d_slot);
+        cudaFree(d_stage);
+    }
+    // Permanent regression test for MXFP4_W2_R1D2: geometry + slot size, GPU unpack bit-exactness
+    // for weights and scales, n_exc > 0, and 0xA5 guard beyond the 204-page MX/MX slot.
+    {
+        const uint32_t R = 768, C = 128;
+        const size_t w2_data_b = (size_t)R * (C * 16), w2_sc_b = (size_t)R * C;
+        std::vector<uint8_t> w2data(w2_data_b), sc(w2_sc_b), got_sc(w2_sc_b), got_w2(w2_data_b), guard(65536);
+        for (size_t i = 0; i < w2data.size(); ++i) w2data[i] = (uint8_t)(i * 73u + 11u);
+        for (uint32_t r = 0; r < R; ++r) {
+            const int base = 120 + (int)(r % 9u);
+            for (uint32_t c = 0; c < C; ++c) {
+                uint8_t v = (uint8_t)(base + ((r * 3u + c * 5u) % 3u));
+                if ((r % 64u) == 0u && (c % 32u) == 0u) v = 250;
+                if (r == R - 1 && c == C - 1) v = 255;
+                sc[(size_t)r * C + c] = v;
+            }
+        }
+        std::vector<uint8_t> bases(R), deltas((size_t)R * 32u, 0);
+        std::vector<uint32_t> exc;
+        for (uint32_t r = 0; r < R; ++r) {
+            uint8_t lo = 255;
+            for (uint32_t c = 0; c < C; ++c) lo = std::min(lo, sc[(size_t)r * C + c]);
+            bases[r] = lo;
+            uint8_t codes[C];
+            for (uint32_t c = 0; c < C; ++c) {
+                const uint8_t s = sc[(size_t)r * C + c];
+                const int d = (int)s - (int)lo;
+                if (d > 2) {
+                    codes[c] = 3;
+                    exc.push_back(((r * C + c) << 8) | s);
+                } else {
+                    codes[c] = (uint8_t)d;
+                }
+            }
+            for (uint32_t b = 0; b < 32; ++b) {
+                const uint8_t* q = codes + 4 * b;
+                deltas[(size_t)r * 32 + b] = (uint8_t)(q[0] | (q[1] << 2) | (q[2] << 4) | (q[3] << 6));
+            }
+        }
+        const uint32_t n_exc = (uint32_t)exc.size();
+        std::vector<uint8_t> blob(kW2R1d2FixedBytes + 4u * n_exc);
+        std::memcpy(blob.data(), &n_exc, 4);
+        std::memcpy(blob.data() + 4, bases.data(), R);
+        std::memcpy(blob.data() + 4 + R, deltas.data(), deltas.size());
+        std::memcpy(blob.data() + kW2R1d2FixedBytes, exc.data(), (size_t)n_exc * 4);
+        const size_t slot_sz = (size_t)kW1MxBytes + kW2MxBytes;
+        const size_t guard_sz = guard.size();
+        bool geom_ok = ncx::matrix_bytes(ncx::C_MXFP4_W2_R1D2, 4096, 768) == 0 &&
+                       ncx::matrix_bytes(ncx::C_MXFP4_W2_R1D2, 768, 4096) == 0;
+        ncx::Expert xe{};
+        xe.c1 = (uint8_t)ncx::C_MXFP4_R1D2;
+        xe.c2 = (uint8_t)ncx::C_MXFP4_W2_R1D2;
+        xe.w2off = kW1R1d2W2Off;
+        xe.bytes = (uint32_t)((kW1R1d2W2Off + w2_data_b + blob.size() + 16383u) & ~(size_t)16383u);
+        geom_ok = geom_ok && gpu_slab_bytes(xe) == slot_sz;
+        uint8_t* d_slot = nullptr;
+        uint8_t* d_blob = nullptr;
+        CK(cudaMalloc(&d_slot, slot_sz + guard_sz));
+        CK(cudaMalloc(&d_blob, blob.size()));
+        CK(cudaMemset(d_slot, 0xA5, slot_sz + guard_sz));
+        CK(cudaMemcpy(d_slot + kW1MxBytes, w2data.data(), w2_data_b, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_blob, blob.data(), blob.size(), cudaMemcpyHostToDevice));
+        ncx::launch_unpack_w2_r1d2_scales(d_blob, d_slot + kW1MxBytes + kW2MxData, 0);
+        CK(cudaStreamSynchronize(0));
+        CK(cudaMemcpy(got_sc.data(), d_slot + kW1MxBytes + kW2MxData, w2_sc_b, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(got_w2.data(), d_slot + kW1MxBytes, w2_data_b, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(guard.data(), d_slot + slot_sz, guard_sz, cudaMemcpyDeviceToHost));
+        int sc_bad = 0, w_bad = 0, guard_bad = 0;
+        for (size_t i = 0; i < w2_sc_b; ++i) sc_bad += (sc[i] != got_sc[i]);
+        for (size_t i = 0; i < w2_data_b; ++i) w_bad += (w2data[i] != got_w2[i]);
+        for (size_t i = 0; i < guard_sz; ++i) guard_bad += (guard[i] != 0xA5u);
+        const bool w2_ok = geom_ok && n_exc > 0 && sc_bad == 0 && w_bad == 0 && guard_bad == 0;
+        std::printf("code=MXFP4_W2_R1D2 geom=%d n_exc=%u scale_mismatches=%d weight_mismatches=%d guard_mismatches=%d %s\n",
+                    geom_ok ? 1 : 0, n_exc, sc_bad, w_bad, guard_bad, w2_ok ? "OK" : "FAIL");
+        if (!w2_ok) ++bad;
+        cudaFree(d_slot);
+        cudaFree(d_blob);
     }
     std::printf("codeccheck: %s\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;
@@ -7681,9 +7957,9 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP)
     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
 #endif
-    std::string model, ids_s, prompts, out, taps, teacher_dir;
-    bool info_kv = false;
-    int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
+    std::string model, ids_s, prompts, out, taps, teacher_dir, calib_layers_s, full_logits_out;
+    bool info_kv = false, calib_trunk_flag = false;
+    int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0, calib_max_trunk_rows = 4096;
     double vram_cap = 0, ram_gib_arg = -1, plan_total = 0, vram_cap1 = 0, peer_share0_arg = -1;
     int peer_dev_arg = -1;
     bool peer_staged_arg = false;
@@ -7697,6 +7973,7 @@ int main(int argc, char** argv) {
         else if (a == "--gen") gen = std::atoi(nx().c_str());
         else if (a == "--prompts") prompts = nx();
         else if (a == "--out") out = nx();
+        else if (a == "--full-logits-out") full_logits_out = nx();
         else if (a == "--teacher-dir") teacher_dir = nx();
         else if (a == "--cpu-experts") cpu_experts_arg = std::atoi(nx().c_str());
         else if (a == "--prefix-cache") prefix_cache_arg = std::atoi(nx().c_str());
@@ -7711,6 +7988,9 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--taps") taps = nx();
+        else if (a == "--calib-trunk") calib_trunk_flag = true;
+        else if (a == "--calib-layers") calib_layers_s = nx();
+        else if (a == "--calib-max-trunk-rows") calib_max_trunk_rows = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--max-prompts") max_prompts = std::atoi(nx().c_str());
         else if (a == "--first-prompt") first = std::atoi(nx().c_str());
         else if (a == "--ctx" || a == "--tmax") {
@@ -7861,6 +8141,20 @@ int main(int argc, char** argv) {
     e.serve_max_ckpts = cmd == "serve" && prefix_cache_arg != 0 ? max_ckpts_arg : 0;
     e.want_golden = (cmd == "golden");
     e.want_tkbench = (cmd == "tkbench");
+    if (cmd == "calib") {
+        if (prompts.empty() || out.empty()) { std::fprintf(stderr, "ncx calib requires --prompts and --out\n"); return 1; }
+        e.calib_out = out;
+        e.calib_trunk = calib_trunk_flag;
+        e.calib_max_trunk_rows = calib_max_trunk_rows;
+        if (!calib_layers_s.empty()) {
+            std::stringstream ss(calib_layers_s);
+            std::string tok;
+            while (std::getline(ss, tok, ',')) if (!tok.empty()) e.calib_layers.push_back(std::atoi(tok.c_str()));
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(out, ec);
+        if (ec) { std::fprintf(stderr, "cannot create calib dir: %s\n", ec.message().c_str()); return 1; }
+    }
     e.kv_stats_requested = (cmd == "bench");
     e.super_prefill = cmd == "bench" || cmd == "longctx" || cmd == "golden" || cmd == "run" || cmd == "dumptaps" || cmd == "gen" || cmd == "serve";
     if (!e.load(model, ctx, tmax)) return 1;
@@ -8528,6 +8822,47 @@ int main(int argc, char** argv) {
         e.log_qcheck_stats("run");
         return 0;
     }
+    if (cmd == "calib") {
+        std::ifstream f(prompts, std::ios::binary);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        std::string txt = ss.str();
+        ncx::Json j;
+        std::string err;
+        if (!ncx::json_parse(txt.data(), txt.size(), j, err)) { std::fprintf(stderr, "prompts: %s\n", err.c_str()); return 1; }
+        int done = 0;
+        long total_tok = 0;
+        double t_all = now_s();
+        for (size_t pi = (size_t)first; pi < j.arr.size() && done < max_prompts; ++pi, ++done) {
+            const ncx::Json& pj = j.arr[pi];
+            std::vector<int> ids;
+            for (auto& v : pj.get("ids")->arr) ids.push_back((int)v.i64());
+            const std::string id = pj.get("id") ? pj.get("id")->str : std::to_string(pi);
+            double t0 = now_s();
+            e.reset();
+            const int n = (int)ids.size();
+            const int ppc = e.pp_begin(n, tmax);
+            for (int o = 0; o < n; o += ppc) {
+                const int T = std::min(ppc, n - o);
+                e.forward(ids.data() + o, T);
+                if (e.calib_trunk && (e.calib_max_trunk_rows == 0 || e.calib_trunk_written["lm_head_x.bin"] < e.calib_max_trunk_rows)) {
+                    for (int r0 = 0; r0 < T; r0 += std::max(1, e.logit_rows)) {
+                        const int m = std::min(e.logit_rows, T - r0);
+                        e.logits(r0, m);
+                        if (e.calib_max_trunk_rows > 0 && e.calib_trunk_written["lm_head_x.bin"] >= e.calib_max_trunk_rows) break;
+                    }
+                }
+            }
+            total_tok += n;
+            std::fprintf(stderr, "[calib] %s: %d tokens in %.1fs (total %ld)\n", id.c_str(), n, now_s() - t0, total_tok);
+        }
+        std::fprintf(stderr, "[calib] done: %d prompts, %ld tokens in %.1fs -> %s\n", done, total_tok, now_s() - t_all, out.c_str());
+        if (e.calib_error) {
+            std::fprintf(stderr, "[calib] FAILED: one or more activation dump writes failed\n");
+            return 1;
+        }
+        return 0;
+    }
     if (cmd == "golden") {
         std::ifstream f(prompts, std::ios::binary);
         std::stringstream ss;
@@ -8537,6 +8872,12 @@ int main(int argc, char** argv) {
         std::string err;
         if (!ncx::json_parse(txt.data(), txt.size(), j, err)) { std::fprintf(stderr, "prompts: %s\n", err.c_str()); return 1; }
         { std::error_code ec; std::filesystem::create_directories(out, ec); if (ec) { std::fprintf(stderr, "cannot create output dir: %s\n", ec.message().c_str()); return 1; } }
+        FILE* ffull = nullptr;
+        unsigned long long full_rows = 0;
+        if (!full_logits_out.empty()) {
+            ffull = std::fopen(full_logits_out.c_str(), "wb");
+            if (!ffull) { std::fprintf(stderr, "cannot open --full-logits-out: %s\n", full_logits_out.c_str()); return 1; }
+        }
         std::vector<float> host((size_t)e.logit_rows * VOCAB);
         int done = 0;
         for (size_t pi = (size_t)first; pi < j.arr.size() && done < max_prompts; ++pi, ++done) {
@@ -8580,6 +8921,18 @@ int main(int argc, char** argv) {
                             }
                         });
                     for (auto& x : th) x.join();
+                    if (ffull) {
+                        for (int r = 0; r < m; ++r) {
+                            const int gi = o + r0 + r;
+                            if (gi >= n - 1) continue;  // next-token positions 0..n-2 in corpus row order
+                            if (std::fwrite(host.data() + (size_t)r * VOCAB, 4, VOCAB, ffull) != (size_t)VOCAB) {
+                                std::fprintf(stderr, "write failed: %s\n", full_logits_out.c_str());
+                                std::fclose(ffull);
+                                return 1;
+                            }
+                            ++full_rows;
+                        }
+                    }
                 }
             }
             std::string fn = out + "/" + id + ".bin";
@@ -8594,6 +8947,10 @@ int main(int argc, char** argv) {
             std::fclose(fo);
             std::fprintf(stderr, "[golden] %s: %d positions in %.1fs -> %s\n", id.c_str(), n, now_s() - t0, fn.c_str());
             e.log_kv_offload_stats(id.c_str());
+        }
+        if (ffull) {
+            if (std::fclose(ffull) != 0) { std::fprintf(stderr, "close failed: %s\n", full_logits_out.c_str()); return 1; }
+            std::fprintf(stderr, "[golden] full logits: %llu rows -> %s\n", full_rows, full_logits_out.c_str());
         }
         return 0;
     }

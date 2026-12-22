@@ -236,14 +236,43 @@ struct NcxCpuExpertPool::Impl {
         const int pmode = 1 | ((j0.flags & 2) ? 2 : 0);
         for (int bb = b; bb < b + nb; ++bb) {
             alignas(64) float h[UMAX][P1_BLK];
+            const int r0 = bb * P1_BLK;
+            const uint8_t* w1_base = j0.slab;
+            int w1_code = j0.c1;
+            int w1_rows = W1_ROWS;
+            int w1_r0 = r0;
+            if (j0.c1 == DC_MX_R1D2) {
+                static thread_local uint8_t tl_mx[P1_BLK * (384 + 24)];
+                std::memcpy(tl_mx, j0.slab + (size_t)r0 * 384u, (size_t)P1_BLK * 384u);
+                const uint64_t* sp = reinterpret_cast<const uint64_t*>(j0.slab + (size_t)W1_ROWS * 384u) + r0;
+                uint64_t* op = reinterpret_cast<uint64_t*>(tl_mx + (size_t)P1_BLK * 384u);
+                auto exp16 = [](uint64_t x) -> uint64_t {
+                    return ((x & 0x0003ULL) <<  0) | ((x & 0x000CULL) <<  6) |
+                           ((x & 0x0030ULL) << 12) | ((x & 0x00C0ULL) << 18) |
+                           ((x & 0x0300ULL) << 24) | ((x & 0x0C00ULL) << 30) |
+                           ((x & 0x3000ULL) << 36) | ((x & 0xC000ULL) << 42);
+                };
+                for (int r = 0; r < P1_BLK; ++r) {
+                    const uint64_t w = sp[r];
+                    const uint64_t base = (w & 0xFFu) * 0x0101010101010101ULL;
+                    const uint64_t d = w >> 8;
+                    op[r * 3 + 0] = base + exp16(d & 0xFFFFu);
+                    op[r * 3 + 1] = base + exp16((d >> 16) & 0xFFFFu);
+                    op[r * 3 + 2] = base + exp16((d >> 32) & 0xFFFFu);
+                }
+                w1_base = tl_mx;
+                w1_code = DC_MX;
+                w1_rows = P1_BLK;
+                w1_r0 = 0;
+            }
             if (M == 1) {
                 const int j = mj[0];
-                if (use_q) qdot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], q1.at((size_t)q1idx[(size_t)j] * W1_COLS), h[0]);
-                else dot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], h[0]);
+                if (use_q) qdot(T, w1_code, w1_base, w1_rows, W1_COLS, w1_r0, P1_BLK, xs[0], q1.at((size_t)q1idx[(size_t)j] * W1_COLS), h[0]);
+                else dot(T, w1_code, w1_base, w1_rows, W1_COLS, w1_r0, P1_BLK, xs[0], h[0]);
             } else {
                 float* outs[UMAX];
                 for (int m = 0; m < M; ++m) outs[m] = h[m];
-                dotm(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs, M, outs);
+                dotm(T, w1_code, w1_base, w1_rows, W1_COLS, w1_r0, P1_BLK, xs, M, outs);
             }
             for (int m = 0; m < M; ++m) {
                 float* hm = h[m];
@@ -258,19 +287,61 @@ struct NcxCpuExpertPool::Impl {
         const int M = ulen[(size_t)u];
         const int* mj = mem.data() + ustart[(size_t)u];
         const NcxCpuExpertJob& j0 = jobs[mj[0]];
+        const uint8_t* w2_base = j0.slab + j0.w2off;
+        int w2_code = j0.c2;
+        int w2_rows_n = W2_ROWS;
+        int w2_r0 = r0;
+        if (j0.c2 == DC_MX_W2_R1D2) {
+            alignas(64) static thread_local uint8_t tl_w2[W2_ROWS * (W2_COLS / 2 + W2_COLS / 32)];
+            const uint8_t* sp = j0.slab + j0.w2off;
+            const size_t data_b = (size_t)W2_ROWS * (W2_COLS / 2);
+            std::memcpy(tl_w2, sp + (size_t)r0 * (W2_COLS / 2), (size_t)nr * (W2_COLS / 2));
+            uint8_t* so = tl_w2 + (size_t)nr * (W2_COLS / 2);
+            const uint8_t* scol = sp + data_b;
+            uint32_t n_exc = 0;
+            std::memcpy(&n_exc, scol, 4);
+            const uint8_t* bases = scol + 4;
+            const uint8_t* deltas = scol + 4 + W2_ROWS;
+            for (int i = 0; i < nr; ++i) {
+                const int row = r0 + i;
+                const uint8_t base = bases[row];
+                const uint8_t* rp = deltas + (size_t)row * 32;
+                uint8_t* op = so + (size_t)i * (W2_COLS / 32);
+                for (int b = 0; b < 32; ++b) {
+                    const uint8_t v = rp[b];
+                    op[4 * b + 0] = (uint8_t)(base + (v & 3u));
+                    op[4 * b + 1] = (uint8_t)(base + ((v >> 2) & 3u));
+                    op[4 * b + 2] = (uint8_t)(base + ((v >> 4) & 3u));
+                    op[4 * b + 3] = (uint8_t)(base + (v >> 6));
+                }
+            }
+            const uint8_t* exc = scol + 4 + W2_ROWS + W2_ROWS * 32;
+            const uint32_t idx0 = (uint32_t)r0 * (W2_COLS / 32);
+            const uint32_t idx1 = idx0 + (uint32_t)nr * (W2_COLS / 32);
+            for (uint32_t i = 0; i < n_exc; ++i) {
+                uint32_t w = 0;
+                std::memcpy(&w, exc + (size_t)i * 4, 4);
+                const uint32_t idx = w >> 8;
+                if (idx >= idx0 && idx < idx1) so[idx - idx0] = (uint8_t)(w & 0xFFu);
+            }
+            w2_base = tl_w2;
+            w2_code = DC_MX;
+            w2_rows_n = nr;
+            w2_r0 = 0;
+        }
         if (M == 1) {
             const int j = mj[0];
             if (use_q)
-                qdot(T, j0.c2, j0.slab + j0.w2off, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS,
+                qdot(T, w2_code, w2_base, w2_rows_n, W2_COLS, w2_r0, nr, a_buf.data() + (size_t)j * W1_ROWS,
                      q2.at((size_t)j * W1_ROWS), j0.y + r0);
             else
-                dot(T, j0.c2, j0.slab + j0.w2off, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS, j0.y + r0);
+                dot(T, w2_code, w2_base, w2_rows_n, W2_COLS, w2_r0, nr, a_buf.data() + (size_t)j * W1_ROWS, j0.y + r0);
             return;
         }
         const float* xs[UMAX];
         float* outs[UMAX];
         for (int m = 0; m < M; ++m) { xs[m] = a_buf.data() + (size_t)mj[m] * W1_ROWS; outs[m] = jobs[mj[m]].y + r0; }
-        dotm(T, j0.c2, j0.slab + j0.w2off, W2_ROWS, W2_COLS, r0, nr, xs, M, outs);
+        dotm(T, w2_code, w2_base, w2_rows_n, W2_COLS, w2_r0, nr, xs, M, outs);
     }
 
     void do_item(int it) {

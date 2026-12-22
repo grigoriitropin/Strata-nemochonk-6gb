@@ -68,7 +68,7 @@ def accepted_archs(profile: int) -> List[str]:
 
 
 CODEC_IDS_BY_NAME = {
-    "S2_K": 2, "S3_K": 3, "S4_K": 4, "S5_K": 5, "S6_K": 6, "S2_E8P": 7, "S8_K": 8, "MXFP4": 9,
+    "S2_K": 2, "S3_K": 3, "S4_K": 4, "S5_K": 5, "S6_K": 6, "S2_E8P": 7, "S8_K": 8, "MXFP4": 9, "MXFP4_R1D2": 10, "MXFP4_W2_R1D2": 11,
     "BF16": 16, "F32": 17, "I32": 18, "I16": 19, "U16": 20, "F16": 20, "U8": 21, "I8": 21,
 }
 ELEM_BYTES = {16: 2, 17: 4, 18: 4, 19: 2, 20: 2, 21: 1}
@@ -80,6 +80,10 @@ def encoded_matrix_bytes(rows: int, cols: int, code: int) -> Optional[int]:
         return n * ELEM_BYTES[code]
     if code == CODEC_MXFP4:
         return n // 2 + n // 32
+    if code == CODEC_MXFP4_R1D2:
+        return (n // 2 + rows * 8) if cols == 768 else None
+    if code == CODEC_MXFP4_W2_R1D2:
+        return None  # variable-length W2 scale block; validated from the slab header
     sb = SB_BYTES_256.get(code)
     return None if sb is None else (n // 256) * sb
 
@@ -127,6 +131,8 @@ CODEC_S6_K = 6
 CODEC_S2_E8P = 7
 CODEC_S8_K = 8
 CODEC_MXFP4 = 9
+CODEC_MXFP4_R1D2 = 10
+CODEC_MXFP4_W2_R1D2 = 11
 CODEC_BF16 = 16
 CODEC_F32 = 17
 
@@ -139,6 +145,8 @@ CODEC_NAMES = {
     CODEC_S2_E8P: "S2_E8P",
     CODEC_S8_K: "S8_K",
     CODEC_MXFP4: "MXFP4",
+    CODEC_MXFP4_R1D2: "MXFP4_R1D2",
+    CODEC_MXFP4_W2_R1D2: "MXFP4_W2_R1D2",
     CODEC_BF16: "BF16",
     CODEC_F32: "F32",
 }
@@ -983,9 +991,45 @@ def audit_strata_file(
                         if c1 not in CODEC_NAMES or c2 not in CODEC_NAMES:
                             report["errors"].append(f"Expert entry {i} invalid codec ids ({c1}, {c2})")
                             break
+                        if c1 == CODEC_MXFP4_W2_R1D2:
+                            report["errors"].append(f"Expert entry {i} uses unsupported MXFP4_W2_R1D2 on W1")
+                            break
+                        if c2 == CODEC_MXFP4_R1D2:
+                            report["errors"].append(f"Expert entry {i} uses unsupported MXFP4_R1D2 on W2")
+                            break
+                        w2_variable_b = None
+                        if c2 == CODEC_MXFP4_W2_R1D2:
+                            w1_b = encoded_matrix_bytes(expert_hidden, latent, c1)
+                            if w1_b is None or w2off != w1_b:
+                                report["errors"].append(
+                                    f"Expert entry {i} MXFP4_W2_R1D2 invalid W1 size/offset ({w1_b} vs {w2off})"
+                                )
+                                break
+                            w2_data_b = latent * (expert_hidden // 2)
+                            delta_row_b = (expert_hidden // 32) * 2 // 8
+                            fixed_b = 4 + latent + latent * delta_row_b
+                            if bbytes < w2off + w2_data_b + fixed_b:
+                                report["errors"].append(f"Expert entry {i} MXFP4_W2_R1D2 slab truncated")
+                                break
+                            bl = _read_unified_range(parts, 4, boff + w2off + w2_data_b, 4)
+                            n_exc = struct.unpack("<I", bl)[0]
+                            max_scales = latent * (expert_hidden // 32)
+                            if n_exc > max_scales:
+                                report["errors"].append(
+                                    f"Expert entry {i} MXFP4_W2_R1D2 invalid n_exc={n_exc}"
+                                )
+                                break
+                            w2_variable_b = w2_data_b + fixed_b + 4 * n_exc
+                            want_body = ((w2off + w2_variable_b + PAGE_ALIGN - 1) // PAGE_ALIGN) * PAGE_ALIGN
+                            if bbytes != want_body:
+                                report["errors"].append(
+                                    f"Expert entry {i} MXFP4_W2_R1D2 body {bbytes} != aligned extent {want_body} "
+                                    f"(w2off={w2off}, w2={w2_variable_b})"
+                                )
+                                break
                         if aux_bytes:
                             w1_b = encoded_matrix_bytes(expert_hidden, latent, c1)
-                            w2_b = encoded_matrix_bytes(latent, expert_hidden, c2)
+                            w2_b = w2_variable_b if w2_variable_b is not None else encoded_matrix_bytes(latent, expert_hidden, c2)
                             want_body = ((w2off + aux1 + PAGE_ALIGN - 1) // PAGE_ALIGN) * PAGE_ALIGN
                             if aux0 != w1_b or aux1 != w2_b or bbytes != want_body:
                                 report["errors"].append(

@@ -128,3 +128,8 @@ node_modules/
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
 DOCS.md
+
+# local quantization/eval artifacts and compiled helpers
+*.so
+*.strata
+*.f32

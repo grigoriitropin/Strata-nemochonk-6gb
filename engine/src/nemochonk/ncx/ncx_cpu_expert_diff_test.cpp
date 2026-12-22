@@ -442,6 +442,138 @@ void check_full_experts(const Tables& T, const uint8_t* e8p) {
                 }
         }
     }
+    // Permanent regression test: DC_MX_R1D2 (headerless uint64_t 2-bit row-delta scales)
+    // must match raw DC_MX bitwise on the full CPU expert path.
+    {
+        const std::vector<uint8_t> w1_raw = make_mx(4096, 768, rng);
+        const std::vector<uint8_t> w2 = make_s3(768, 4096, rng);
+        std::vector<uint8_t> w1_mx = w1_raw;
+        const size_t data_b = 4096u * 384u;
+        const size_t r1d2_b = 4096u * 8u;
+        std::vector<uint8_t> w1_r1d2(data_b + r1d2_b, 0);
+        std::memcpy(w1_r1d2.data(), w1_mx.data(), data_b);
+        for (int r = 0; r < 4096; ++r) {
+            const uint8_t base = (uint8_t)(122 + (r & 7));
+            uint64_t w = base;
+            for (int c = 0; c < 24; ++c) {
+                const uint8_t d = (uint8_t)((r * 5 + c * 3) & 3);
+                w1_mx[data_b + (size_t)r * 24 + c] = (uint8_t)(base + d);
+                w |= ((uint64_t)d) << (8 + c * 2);
+            }
+            std::memcpy(w1_r1d2.data() + data_b + (size_t)r * 8, &w, 8);
+        }
+        const size_t w2off_mx = w1_mx.size();
+        const size_t w2off_r1 = w1_r1d2.size();
+        std::vector<uint8_t> slab_mx(w2off_mx + w2.size(), 0);
+        std::vector<uint8_t> slab_r1(w2off_r1 + w2.size(), 0);
+        std::memcpy(slab_mx.data(), w1_mx.data(), w1_mx.size());
+        std::memcpy(slab_mx.data() + w2off_mx, w2.data(), w2.size());
+        std::memcpy(slab_r1.data(), w1_r1d2.data(), w1_r1d2.size());
+        std::memcpy(slab_r1.data() + w2off_r1, w2.data(), w2.size());
+        std::vector<float> y_mx(768, 0.0f), y_r1(768, 0.0f);
+        ncx::NcxCpuExpertPool pool(1, e8p);
+        if (!pool.force_isa("avx2")) {
+            std::fprintf(stderr, "FAIL r1d2 test pool avx2 not selectable\n");
+            ++g_fails;
+        } else {
+            ncx::NcxCpuExpertJob jm{slab_mx.data(), (uint32_t)w2off_mx, (uint8_t)DC_MX, (uint8_t)DC_S3, 2, z.data(), nullptr, y_mx.data()};
+            ncx::NcxCpuExpertJob jr{slab_r1.data(), (uint32_t)w2off_r1, (uint8_t)ncx::cpux::DC_MX_R1D2, (uint8_t)DC_S3, 2, z.data(), nullptr, y_r1.data()};
+            pool.run(&jm, 1);
+            pool.run(&jr, 1);
+            for (int i = 0; i < 768; ++i)
+                if (!same_bits(y_r1[(size_t)i], y_mx[(size_t)i])) {
+                    std::fprintf(stderr, "FAIL full-expert DC_MX_R1D2 row=%d got=0x%08x ref=0x%08x\n", i,
+                                 bits_of(y_r1[(size_t)i]), bits_of(y_mx[(size_t)i]));
+                    ++g_fails;
+                    break;
+                }
+        }
+    }
+    // Permanent regression test: {DC_MX_R1D2, DC_MX_W2_R1D2} vs {DC_MX, DC_MX} bitwise on the full CPU path,
+    // including W2 R1D2 exceptions (n_exc > 0) and a preserved 255 scale byte.
+    {
+        const std::vector<uint8_t> w1_raw = make_mx(4096, 768, rng);
+        const std::vector<uint8_t> w2_raw = make_mx(768, 4096, rng);
+        std::vector<uint8_t> w1_mx = w1_raw;
+        const size_t w1_data_b = 4096u * 384u, w1_sc_b = 4096u * 24u;
+        std::vector<uint8_t> w1_r1d2(w1_data_b + 4096u * 8u, 0);
+        std::memcpy(w1_r1d2.data(), w1_mx.data(), w1_data_b);
+        for (int r = 0; r < 4096; ++r) {
+            const uint8_t base = (uint8_t)(122 + (r & 7));
+            uint64_t w = base;
+            for (int c = 0; c < 24; ++c) {
+                const uint8_t d = (uint8_t)((r * 5 + c * 3) & 3);
+                w1_mx[w1_data_b + (size_t)r * 24 + c] = (uint8_t)(base + d);
+                w |= ((uint64_t)d) << (8 + c * 2);
+            }
+            std::memcpy(w1_r1d2.data() + w1_data_b + (size_t)r * 8, &w, 8);
+        }
+        std::vector<uint8_t> w2_mx = w2_raw;
+        const size_t w2_data_b = 768u * 2048u, w2_sc_b = 768u * 128u;
+        std::vector<uint8_t> s2(w2_sc_b), bases(768), deltas(768u * 32u, 0);
+        std::vector<uint32_t> exc;
+        for (int r = 0; r < 768; ++r)
+            for (int c = 0; c < 128; ++c) {
+                int v = 120 + (r % 7) + ((r * 3 + c * 5) % 3);
+                if ((r % 32) == 0 && (c % 16) == 0) v = 245;
+                if (r == 767 && c == 127) v = 255;
+                s2[(size_t)r * 128 + c] = (uint8_t)v;
+            }
+        std::memcpy(w2_mx.data() + w2_data_b, s2.data(), w2_sc_b);
+        for (int r = 0; r < 768; ++r) {
+            uint8_t lo = 255;
+            for (int c = 0; c < 128; ++c) lo = std::min(lo, s2[(size_t)r * 128 + c]);
+            bases[(size_t)r] = lo;
+            uint8_t codes[128];
+            for (int c = 0; c < 128; ++c) {
+                const uint8_t s = s2[(size_t)r * 128 + c];
+                const int d = (int)s - (int)lo;
+                if (d > 2) {
+                    codes[c] = 3;
+                    exc.push_back((((uint32_t)r * 128u + (uint32_t)c) << 8) | s);
+                } else codes[c] = (uint8_t)d;
+            }
+            for (int b = 0; b < 32; ++b) {
+                const uint8_t* q = codes + 4 * b;
+                deltas[(size_t)r * 32 + b] = (uint8_t)(q[0] | (q[1] << 2) | (q[2] << 4) | (q[3] << 6));
+            }
+        }
+        const uint32_t n_exc = (uint32_t)exc.size();
+        const size_t fixed = 4u + 768u + 768u * 32u;
+        std::vector<uint8_t> blob(fixed + 4u * n_exc);
+        std::memcpy(blob.data(), &n_exc, 4);
+        std::memcpy(blob.data() + 4, bases.data(), 768);
+        std::memcpy(blob.data() + 4 + 768, deltas.data(), deltas.size());
+        std::memcpy(blob.data() + fixed, exc.data(), (size_t)n_exc * 4);
+        const size_t w2off_mx = w1_mx.size();
+        const size_t w2off_r1 = w1_r1d2.size();
+        std::vector<uint8_t> slab_mx(w2off_mx + w2_mx.size(), 0);
+        std::vector<uint8_t> slab_r1(w2off_r1 + w2_data_b + blob.size(), 0);
+        std::memcpy(slab_mx.data(), w1_mx.data(), w1_mx.size());
+        std::memcpy(slab_mx.data() + w2off_mx, w2_mx.data(), w2_mx.size());
+        std::memcpy(slab_r1.data(), w1_r1d2.data(), w1_r1d2.size());
+        std::memcpy(slab_r1.data() + w2off_r1, w2_mx.data(), w2_data_b);
+        std::memcpy(slab_r1.data() + w2off_r1 + w2_data_b, blob.data(), blob.size());
+        std::vector<float> y_mx(768, 0.0f), y_r1(768, 0.0f);
+        ncx::NcxCpuExpertPool pool(1, e8p);
+        if (!pool.force_isa("avx2")) {
+            std::fprintf(stderr, "FAIL w2 r1d2 test pool avx2 not selectable\n");
+            ++g_fails;
+        } else {
+            ncx::NcxCpuExpertJob jm{slab_mx.data(), (uint32_t)w2off_mx, (uint8_t)DC_MX, (uint8_t)DC_MX, 0, z.data(), nullptr, y_mx.data()};
+            ncx::NcxCpuExpertJob jr{slab_r1.data(), (uint32_t)w2off_r1, (uint8_t)ncx::cpux::DC_MX_R1D2,
+                                    (uint8_t)ncx::cpux::DC_MX_W2_R1D2, 0, z.data(), nullptr, y_r1.data()};
+            pool.run(&jm, 1);
+            pool.run(&jr, 1);
+            for (int i = 0; i < 768; ++i)
+                if (!same_bits(y_r1[(size_t)i], y_mx[(size_t)i])) {
+                    std::fprintf(stderr, "FAIL full-expert DC_MX_W2_R1D2 n_exc=%u row=%d got=0x%08x ref=0x%08x\n", n_exc, i,
+                                 bits_of(y_r1[(size_t)i]), bits_of(y_mx[(size_t)i]));
+                    ++g_fails;
+                    break;
+                }
+        }
+    }
 }
 
 void check_post128() {

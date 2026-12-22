@@ -5,7 +5,7 @@
 
 namespace ncx::cpux {
 
-enum : int { DC_S3 = 3, DC_S4 = 4, DC_S6 = 6, DC_E8P = 7, DC_S8 = 8, DC_MX = 9 };
+enum : int { DC_S3 = 3, DC_S4 = 4, DC_S6 = 6, DC_E8P = 7, DC_S8 = 8, DC_MX = 9, DC_MX_R1D2 = 10, DC_MX_W2_R1D2 = 11 };
 
 inline int sb_bytes(int code) {
     switch (code) {

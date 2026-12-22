@@ -136,6 +136,8 @@ int code_from_name(const std::string& n) {
     if (n == "S2_E8P") return C_S2_E8P;
     if (n == "S8_K") return C_S8_K;
     if (n == "MXFP4") return C_MXFP4;
+    if (n == "MXFP4_R1D2") return C_MXFP4_R1D2;
+    if (n == "MXFP4_W2_R1D2") return C_MXFP4_W2_R1D2;
     if (n == "BF16") return C_BF16;
     if (n == "F32") return C_F32;
     if (n == "I32") return C_I32;
@@ -155,6 +157,8 @@ uint64_t matrix_bytes(int code, uint64_t rows, uint64_t cols) {
         case C_S6_K: return n / 256 * 198;
         case C_S8_K: return n / 256 * 262;
         case C_MXFP4: return n / 2 + n / 32;
+        case C_MXFP4_R1D2: return cols == 768 ? (n / 2 + rows * 8) : 0;
+        case C_MXFP4_W2_R1D2: return 0;  // variable length W2 scale block (validated from the slab header)
         case C_BF16: case C_I16: case C_U16: return n * 2;
         case C_F32: case C_I32: return n * 4;
         case C_U8: return n;
@@ -300,6 +304,46 @@ bool Pack::open(const std::string& p, std::string& err) {
             uint32_t pb = rd32(r + 0x1C);
             std::memcpy(&x.p_hit, &pb, 4);
             if (x.off + x.bytes > sec_off[4] + sec_len[4]) { err = "expert slab beyond Section 4"; return false; }
+            if (x.c1 == C_MXFP4_W2_R1D2) {
+                err = "unsupported MXFP4_W2_R1D2 on W1";
+                return false;
+            }
+            if (x.c1 == C_MXFP4_R1D2 && (x.w2off != 4096u * 392u || x.bytes < x.w2off)) {
+                err = "invalid MXFP4_R1D2 expert slab geometry";
+                return false;
+            }
+            if (x.c2 == C_MXFP4_R1D2) {
+                err = "unsupported MXFP4_R1D2 on W2";
+                return false;
+            }
+            if (x.c2 == C_MXFP4_W2_R1D2) {
+                static constexpr uint64_t kW2Data = 768ull * 2048ull;
+                static constexpr uint64_t kW2MinScales = 4ull + 768ull + 768ull * 32ull;
+                const uint64_t w1_expected = matrix_bytes((int)x.c1, 4096, 768);
+                if (w1_expected == 0 || x.w2off != w1_expected || x.bytes <= x.w2off) {
+                    err = "invalid MXFP4_W2_R1D2 slab geometry";
+                    return false;
+                }
+                const uint64_t span = (uint64_t)x.bytes - x.w2off;
+                if (span < kW2Data + kW2MinScales) {
+                    err = "truncated MXFP4_W2_R1D2 W2 payload";
+                    return false;
+                }
+                const uint8_t* sp = map + x.off + x.w2off + kW2Data;
+                uint32_t n_exc = 0;
+                std::memcpy(&n_exc, sp, 4);
+                if (n_exc > 768u * 128u) {
+                    err = "invalid MXFP4_W2_R1D2 exception count";
+                    return false;
+                }
+                const uint64_t blob = kW2MinScales + 4ull * n_exc;
+                const uint64_t used = (uint64_t)x.w2off + kW2Data + blob;
+                const uint64_t aligned = (used + 16383ull) & ~16383ull;
+                if (blob > span - kW2Data || aligned != x.bytes) {
+                    err = "invalid MXFP4_W2_R1D2 W2 byte extent";
+                    return false;
+                }
+            }
         }
     }
     // nc-vast: the routing prior used for the residency order is the Section 2 blob `strp_prior_f32` (float32 [moe layers x experts],

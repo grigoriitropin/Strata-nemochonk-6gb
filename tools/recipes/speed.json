@@ -1,0 +1,114 @@
+{
+  "schema_version": "nemochonk_convert_recipe_v1",
+  "profile": "speed",
+  "description": "Final NemoChonk SpeedV3 profile: homogeneous 175-page expert slabs (14,336 x W1 MXFP4_R1D2 lossless / W2 S3_K FWHT128+IW+rank-1, flags=2), GDP-in S4_K calm / S5_K spiky, shared W1 S5_K, embeddings S8_K+FWHT128, GDP/DSA wo and DSA wq S8_K, dense/shared W2/LM-head S6_K, protected tensors original precision with reference FP8 block-32 roundtrip where .qscale_weight exists.",
+  "model": {
+    "architecture": "nemochonk_mistral5_nano_95b_a7b",
+    "format_version": "strata_v3.1_c1.2",
+    "expected_trunk_tensors": 869,
+    "expected_moe_layers": 28,
+    "expected_experts_per_layer": 512,
+    "expert_hidden_dim": 4096,
+    "latent_dim": 768,
+    "dim": 3072,
+    "vocab_size": 262144
+  },
+  "output": {
+    "tier": "speedv3_43",
+    "w1_apply_fwht": false,
+    "w2_apply_fwht": true,
+    "section5_generator": "speedv3_43",
+    "section5_version": 31,
+    "section5_codes": ["S3_K", "S4_K", "S5_K", "S6_K", "S8_K", "MXFP4"],
+    "protect_w1_mxfp4_blk": [3, 4, 5, 7, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 20, 22, 23, 24, 25, 27, 28, 29, 30, 32, 33, 34, 36, 37]
+  },
+  "calibration": {
+    "dirs": {
+      "trunk": "act64k_calib",
+      "wo": "act_wo_eval",
+      "moe": "act64k_calib"
+    },
+    "shrinkage_lambda": 20.0,
+    "rank1_sweeps": 3,
+    "rank1_damping": 0.05,
+    "expert_token_cap": 512,
+    "layer_moment_rows": 64,
+    "clamp_scale": 16.0
+  },
+  "trunk": {
+    "embedding": {"codec": "S8_K", "method": "clip", "fwht128": true},
+    "lm_head": {"codec": "S6_K", "method": "clip", "fwht128": true},
+    "groups": {
+      "gdp_in": {
+        "split_by_layers": {
+          "spiky_layers": [7, 14, 16, 38, 54, 61, 63, 66, 68, 70],
+          "calm": {"codec": "S4_K", "method": "clip", "fwht128": true},
+          "spiky": {"codec": "S5_K", "method": "clip", "fwht128": true}
+        }
+      },
+      "gdp_wo": {
+        "codec": "S8_K",
+        "fwht128": true,
+        "method_by_layer": {
+          "clip": [0, 7, 38],
+          "iw": [11, 16, 29, 34, 43, 70],
+          "rank1": [2, 4, 9, 14, 18, 20, 23, 25, 27, 32, 36, 41, 45, 47, 50, 52, 54, 56, 59, 61, 63, 66, 68]
+        }
+      },
+      "dsa_wo": {
+        "codec": "S8_K",
+        "fwht128": true,
+        "method_by_layer": {
+          "clip": [21, 30, 39, 48],
+          "iw": [57],
+          "rank1": [5, 12, 64]
+        }
+      },
+      "dsa_wq": {"codec": "S8_K", "method": "rank1", "fwht128": true},
+      "dense": {"codec": "S6_K", "method": "rank1", "fwht128": true},
+      "shared_w1": {"codec": "S5_K", "method": "clip", "fwht128": true},
+      "shared_w2": {"codec": "S6_K", "method": "rank1", "fwht128": true}
+    }
+  },
+  "experts": {
+    "strategy": "homogeneous_speedv3",
+    "uniform": true,
+    "w1": {
+      "codec": "MXFP4_R1D2",
+      "scale_codec": "r1_d2_u64",
+      "strict_representable": true,
+      "exceptions_allowed": 0,
+      "fwht128": false
+    },
+    "w2": {
+      "codec": "S3_K",
+      "fwht128": true,
+      "method": "rank1"
+    },
+    "expert_flags": 2,
+    "expert_slab_pages": 175,
+    "w1_bytes": 1605632,
+    "w2_bytes": 1253376,
+    "zero_pad_bytes": 8192,
+    "slab_alignment_bytes": 16384
+  },
+  "selftest": {
+    "trunk_samples": [
+      "layers.0.attention.w_gdp_in.weight",
+      "layers.7.attention.w_gdp_in.weight",
+      "layers.5.shared_experts.w1.weight",
+      "layers.5.shared_experts.w2.weight",
+      "layers.5.attention.wo.weight",
+      "layers.11.attention.wo.weight",
+      "layers.0.attention.wo.weight",
+      "tok_embeddings.weight",
+      "output.weight",
+      "norm.weight",
+      "wide_residual_readout.read_logit",
+      "sq.e8p_tables",
+      "layers.5.router_biases",
+      "layers.0.attention.w_conv1d.weight",
+      "layers.5.routed_expert_up_proj.weight"
+    ]
+  }
+}

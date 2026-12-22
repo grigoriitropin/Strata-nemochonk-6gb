@@ -41,7 +41,7 @@ inline const Json* Json::get(const std::string& k) const {
 bool json_parse(const char* s, size_t n, Json& out, std::string& err);
 
 enum Code : int {
-    C_S2_K = 2, C_S3_K = 3, C_S4_K = 4, C_S5_K = 5, C_S6_K = 6, C_S2_E8P = 7, C_S8_K = 8, C_MXFP4 = 9,
+    C_S2_K = 2, C_S3_K = 3, C_S4_K = 4, C_S5_K = 5, C_S6_K = 6, C_S2_E8P = 7, C_S8_K = 8, C_MXFP4 = 9, C_MXFP4_R1D2 = 10, C_MXFP4_W2_R1D2 = 11,
     C_BF16 = 16, C_F32 = 17, C_I32 = 18, C_I16 = 19, C_U16 = 20, C_U8 = 21
 };
 int code_from_name(const std::string& n);
