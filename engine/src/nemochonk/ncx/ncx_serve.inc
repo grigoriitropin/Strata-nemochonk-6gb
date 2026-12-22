@@ -40,7 +40,7 @@ struct NcxCkpt {
     bool pinned = false;
 };
 
-static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
+static size_t ncx_ckpt_layer_bytes() { return gdp_running_state_layer_bytes(); }
 
 static uint64_t ncx_ckpt_bytes(const NcxCkpt& c) {
     return (uint64_t)c.blob.capacity() + (uint64_t)c.toks.capacity() * sizeof(int);
@@ -189,6 +189,8 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
     // the reader thread is detached (it can sit in getline after QUIT), so the queue lives as long as the longer of the two
     const std::shared_ptr<Q> qp = std::make_shared<Q>();
     Q& q = *qp;
+    e.super_cancel_source = &q.stop_for;
+    e.super_cancel_gen = 0;
     std::thread rd([qp]() {
         Q& q = *qp;
         uint64_t nq = 0;
@@ -533,6 +535,7 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
         if (line == "QUIT" || line == "EXIT") break;
         if (line.rfind("GEN ", 0) != 0) continue;
         const uint64_t gen_no = ++gen_seq;
+        e.super_cancel_gen = gen_no;
         auto stop_req = [&]() { return q.stop_for.load() >= gen_no; };
         std::istringstream iss(line.substr(4));
         int max_new = 128;
@@ -655,8 +658,12 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
         bool stopped = false;
         const double t0 = now_s();
         double last_pp = t0;
-        int ppc = e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        // Adaptive super-batch: the forward call size is bounded by the next checkpoint cut, so the borrowed
+        // chunk-state arena never needs slots for chunks that cannot run in one call.
+        const int serve_span = ckpt_every > 0 ? std::min(n - o, ckpt_every) : (n - o);
+        int ppc = e.pp_begin(n - o, tmax, serve_span);  // big prefill chunk on the row scratch/scalar state borrowed from the cold hot slots (restored by decode/pp_end)
         while (o < n) {
+            if (stop_req()) { stopped = true; break; }
             int next_cut = n;
             if (ckpt_every > 0) {
                 const int grid = (o / ckpt_every + 1) * ckpt_every;
@@ -678,6 +685,7 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
                 }
             }
             e.forward(ids.data() + o, T);
+            if (e.last_forward_cancelled) { stopped = true; break; }  // rolled back to o; do not commit the partial batch
             kv_write(o, ids.data() + o, T);
             live.insert(live.end(), ids.begin() + o, ids.begin() + o + T);
             o += T;
@@ -694,7 +702,7 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
         }
         const double pp_ms = (now_s() - t0) * 1000.0;
         if (stopped) {
-            if (e.pp_on) e.pp_end();  // restore borrowed hot slots before the next request (STOP mid-prefill)
+            if (e.pp_on || e.super_S) e.pp_end();  // restore borrowed hot slots before the next request (STOP mid-prefill)
             std::printf("DONE 0 %d %.2f 0.00 stopped %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
                         (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0 + e.tier.cpu_expert_calls - c0));
             std::fflush(stdout);
@@ -702,7 +710,7 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
         }
         add_ckpt(false, -1);  // end of prompt
         if (max_new == 0) {
-            if (e.pp_on) e.pp_end();  // prefill-only request: restore borrowed hot slots before the next request
+            if (e.pp_on || e.super_S) e.pp_end();  // prefill-only request: restore borrowed hot slots before the next request
             std::printf("DONE 0 %d %.2f 0.00 length %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
                         (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0 + e.tier.cpu_expert_calls - c0));
             std::fflush(stdout);
@@ -738,7 +746,7 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
             next = pick();
             if (next < 0) nonfinite_logits = true;
         }
-        if (e.pp_on) e.pp_end();  // requests that end before the first decode forward (max_new=1, EOS, STOP)
+        if (e.pp_on || e.super_S) e.pp_end();  // requests that end before the first decode forward (max_new=1, EOS, STOP)
         if (nonfinite_logits) {
             std::fprintf(stderr, "[ncx] serve: non-finite logits (no finite value; request ended at pos=%d, generated=%d)\n",
                          e.pos, gen_cnt);
@@ -754,6 +762,7 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
         std::fflush(stdout);
         e.log_kv_offload_stats("serve");
     }
+    e.super_cancel_source = nullptr;
     rd.detach();
     return 0;
 }
