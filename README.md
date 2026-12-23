@@ -16,6 +16,8 @@ hf download DewDgiP/NemoChonk-Nano-95B-A7B-Preview-Strata-6gb \
 
 > These packs require this fork (`ncx` + `python3 -m server`) and are not compatible with vanilla Strata or `llama.cpp`.
 
+> **AI Development Disclosure:** The quantization code/recipes, 6 GB VRAM engine optimizations, and server changes in this fork were developed by AI models (LLM agents) under human direction and testing. Automated tests, pack audits, and reproducible conversion/evaluation scripts are included in the repository for independent verification.
+
 ## Requirements
 
 - **Tested on:** RTX 4050 Laptop (6 GB VRAM, SM89) + 64 GB system RAM (hot experts cached in VRAM, remaining experts in system RAM without SSD spillover at `512k` with default `--park-mib 4096`; for `Quality` at `1m`, use `--park-mib 2048`).
@@ -60,7 +62,7 @@ python3 -m server --model models/NemoChonk-Nano-95B-A7B-Speed.strata \
 
 ## Benchmarks
 
-Quality and speed benchmarks will be added after the fresh eval pass on the final engine.
+Quality and speed benchmarks will be added after the fresh eval pass on the final engine. Note that the evaluation runs and reports are also conducted by LLM agents; the evaluation harness and public corpus are included in [`tools/eval/`](tools/eval/README.md) for independent reproduction.
 
 ## Models
 
