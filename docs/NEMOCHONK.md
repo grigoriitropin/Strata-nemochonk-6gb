@@ -44,12 +44,21 @@ Separate entry points:
 ctest --test-dir build-nemochonk --output-on-failure
 ```
 
-Registered CTest cases in the main build:
+Registered CTest cases in the main build (`engine/src/nemochonk/CMakeLists.txt`):
 
 - `nc_unit_test`
 - `ncx_codeccheck`
 - `ncx_cli` (when Python 3 is found)
+- `ncx_super` (when `NCX_TEST_MODEL` is set and Python 3 is found)
 - `nc_cuda_config` (NVIDIA + Ninja/Makefiles + Python 3)
+- `ncx_dsa_topk_diff_test` (NVIDIA CUDA differential test for deterministic DSA top-2048)
+- `ncx_pool_policy_test`
+- `ncx_ram_budget_test`
+- `ncx_bench_json_test`
+- `ncx_cpu_expert_diff_test` (on x86)
+
+An additional manual differential binary, `ncx_expert_gpu_diff_test`, is built on
+NVIDIA `sm_80+` (takes a real `.strata` pack, so it is not registered in CTest).
 
 Direct checks:
 
@@ -93,20 +102,43 @@ The device planner initializes the CUDA runtime, streams/events, cuBLAS and its 
 
 ### Commands
 
+Run `ncx --help` (or `-h` / `help`) for the built-in summary of commands, options, and key `NCX_*` environment variables.
+
 ```sh
-ncx plan    --model PACK --ctx N --tmax N [--gpu-total-gib G | --gpu-actual] [--vram-gib G] [--vram-reserve-mib M] [--taps golden|tkbench]
-ncx serve   --model PACK --ctx N --tmax N [--prefix-cache 0|1] [--max-ckpts N] [--ckpt-every N] [--ckpt-root-min N] [--park-mib N] [--park-min-tokens N]
-ncx s5check --model PACK
+ncx plan     --model PACK --ctx N --tmax N [--gpu-total-gib G | --gpu-actual] [--vram-gib G] [--vram-reserve-mib M] [--taps golden|tkbench]
+ncx serve    --model PACK --ctx N --tmax N [--prefix-cache 0|1] [--max-ckpts N] [--ckpt-every N] [--ckpt-root-min N] [--park-mib N] [--park-min-tokens N]
+ncx info     --model PACK [--kv]
+ncx s5check  --model PACK
 ncx codeccheck
-ncx run     --model PACK --ids 1,2,3 [--gen N]
-ncx golden  --model PACK --prompts prompts.json --out DIR [--max-prompts N] [--teacher-dir DIR]
-ncx tkbench --model PACK --ctx N --tmax N
+ncx idxcheck [--ctx N]
+ncx pptest
+ncx gbench
+ncx run      --model PACK --ids 1,2,3 [--gen N]
+ncx golden   --model PACK --prompts prompts.json --out DIR [--max-prompts N] [--teacher-dir DIR] [--full-logits-out FILE]
+ncx calib    --model PACK --prompts prompts.json --out DIR [--calib-trunk] [--calib-layers ...] [--calib-max-trunk-rows N]
+ncx tkbench  --model PACK --ctx N --tmax N
+ncx kbench   --model PACK --ctx N --tmax N
+ncx longctx  --model PACK --ctx N --tmax N
 ncx dumptaps --model PACK --ids 1,2,3 --taps DIR
-ncx bench   --model PACK --prompts prompts.json --ids 1024 --gen 128 --ctx 8192 --tmax 1024 [--out out.json]
-ncx gen     --model PACK --prompts prompts.json --first-prompt N --max-prompts M --gen G [--ctx N --tmax N]
+ncx bench    --model PACK --prompts prompts.json --ids 1024 --gen 128 --ctx 8192 --tmax 1024 [--out out.json]
+ncx gen      --model PACK --prompts prompts.json --first-prompt N --max-prompts M --gen G [--ctx N --tmax N]
 ```
 
-Additional commands and options are defined in `ncx_main.cu`.
+Additional commands (such as `vmmtest` on HIP builds) and options are defined in `ncx_main.cu`.
+
+#### Key environment variables
+
+- `NCX_KV_OFFLOAD=0|1` — keep KV history in pinned host RAM with a VRAM ring cache (default `0` in raw `ncx`; enabled automatically by `python3 -m server` with `--kv q8_0|bf16`). Required for conversation parking.
+- `NCX_KV_TYPE=bf16|q8_0` — offloaded KV precision (default `bf16` in raw `ncx`, `q8_0` in `python3 -m server`; `q8_0` requires `NCX_KV_OFFLOAD=1`).
+- `NCX_KV_CACHE_TOKENS=N` — VRAM ring tokens for KV offload (default `512`).
+- `NCX_IDX_TYPE=bf16|q8_0` — DSA indexer key cache precision (default `bf16`).
+- `NCX_IDX_OFFLOAD=0|1` — opt-in partial offload of BF16 indexer keys to pinned mapped host RAM plus a VRAM ring cache (default `0`; BF16-only, incompatible with `NCX_QCHECK=1`, `NCX_ELASTIC_KV=1`, and HIP).
+- `NCX_IDX_CACHE_TOKENS=N` — VRAM ring tokens for indexer offload (default `512`).
+- `NCX_CPU_EXPERTS=N` — override CPU expert worker count (`0` forces GPU-only).
+- `NCX_ELASTIC_KV=0|1` — enable VMM elastic KV arena (default `0`).
+- `NCX_PLAN_DETAIL=1` — include detailed buffer/arena breakdown in `ncx plan` JSON.
+
+`ncx` defaults to `--ctx 8192`, `--tmax 512` on GPUs with `<10 GiB` VRAM, `--prefix-cache 1`, `--max-ckpts 12`, `--ckpt-every 4096`, `--ckpt-root-min 2048`, `--park-mib 2048`, and `--park-min-tokens 1024`. DSA top-2048 selection uses a deterministic radix `11+11+10` path across long contexts.
 
 #### `plan`
 
@@ -124,7 +156,8 @@ Additional commands and options are defined in `ncx_main.cu`.
 - `--taps golden` accounts for `min(Tmax, 8)` logit rows (logit batches use packed GEMV; there is no sliced LM-head chunk).
 - `--taps tkbench` accounts for the 512 MiB L2-flush buffer allocated before the expert pool for `tkbench`.
 - `runtime_headroom_gib` is kept free beyond the configured reserve so the reserve remains available after lazy CUDA module loading; runtime load and `--gpu-actual` use the same accounting code.
-- `--vram-gib` caps the total device-memory budget; `--vram-reserve-mib` overrides the reserve when no `--vram-gib` cap is given (same policy as runtime load; the arch default is 64 MiB). The final runtime pool size is measured after the pinned RAM tier is actually allocated; the pinned-H2D probe is complete and freed before that pool sizing.
+- `--vram-gib` caps the usable device-memory budget; `--vram-reserve-mib` sets the reserve (default 64 MiB from the arch table). In `Engine::effective_vram_budget()` (shared by `plan`, `plan --gpu-actual`, and runtime load), an explicit `--vram-reserve-mib` applies on top of `min(phys_total, cap)`; if omitted with `--vram-gib`, the cap is treated as already excluding the user's reserve and the physical reserve is checked only against card total. The final runtime pool size is measured after the pinned RAM tier is actually allocated; the pinned-H2D probe is complete and freed before that pool sizing.
+- `ncx plan` JSON also reports host-RAM budget fields: `ram_available_gib`, `ram_reserve_gib`, `ram_budget_gib`, `ram_mandatory_gib`, `ram_expert_budget_gib`, `ram_committed_gib`, `ram_load_peak_gib`, `ram_pinned_gib`, `ram_pageable_gib`, `ram_stage_gib`, `ram_pack_gib`, `ram_pinned_experts`, `ram_pageable_experts`, and `ram_pack_experts`. Set `NCX_PLAN_DETAIL=1` to append the detailed arena/buffer breakdown.
 
 `ncx bench` reports VRAM hits, PCIe expert loads and CPU expert computes separately:
 `expert_hit_rate` is the VRAM hit share over all routed expert accesses (`expert_requests = expert_vram_hits + expert_pcie_loads + expert_cpu_computes`), not only over GPU cache lookups. Use a real prompt file and `NCX_BENCH_DEEP=1` to decode from the end of the last prefill rather than from a short reset prompt.
@@ -139,6 +172,7 @@ Additional commands and options are defined in `ncx_main.cu`.
   - `STOP` — cancels the `GEN` it follows
   - `QUIT` / `EXIT` — exits
 - output: optional `RESUME <n>`, `PP <done> <total> <ms> <tok/s>`, `T <id>` per generated token, `DONE <gen> <prompt_tokens> <pp_ms> <tg_ms> <finish> <reused> <expert_hits> <expert_lookups>`, and `ERR <reason>` on invalid input.
+- prefix cache & parking: saves a checkpoint before trailing `[THINK]`/`[/THINK]` markers so multi-turn follow-ups that strip reasoning hit `RESUME`, supersedes stale parked snapshots by prompt length, and protects the restored branch across A → B → A parking. When `NCX_IDX_OFFLOAD=1` is active, parking copies the host BF16 indexer history directly.
 
 #### `golden`, `s5check`, `codeccheck`, `tkbench`
 
@@ -165,7 +199,9 @@ Source-pack quality metrics are stored under `source_metrics` in the manifest ra
 
 ## Tools
 
-- `tools/nemochonk_native_s6_convert.py` — streaming converter from the original NemoChonk safetensors checkpoint to a Native-S6 `.strata` pack: `S6_K` + FWHT128 trunk matrices (FP8 E4M3 roundtrip applied identically where `.qscale_weight` exists), BF16 dense/embedding paths, split BF16 GDP decay/beta, bit-exact planar MXFP4 expert slabs, rank-uniform routing prior from the original router biases, and generated Section 5 vectors. It writes Section 0–5 with alignment and SHA-256 and links the output atomically.
+- `tools/nemochonk_convert.py` + `tools/recipes/` (`speed.json`, `quality.json`) + `tools/quant/` — calibrated converter from original NemoChonk safetensors to the `Speed` and `Quality` `.strata` packs; see [tools/recipes/README.md](../tools/recipes/README.md) and [tools/quant/README.md](../tools/quant/README.md).
+- `tools/nemochonk_native_s6_convert.py` — streaming calibration-free converter from the original NemoChonk safetensors checkpoint to a Native-S6 `.strata` pack (also usable as a bootstrap pack for `ncx calib`): `S6_K` + FWHT128 trunk matrices (FP8 E4M3 roundtrip applied identically where `.qscale_weight` exists), BF16 dense/embedding paths, split BF16 GDP decay/beta, bit-exact planar MXFP4 expert slabs, rank-uniform routing prior from the original router biases, and generated Section 5 vectors. It writes Section 0–5 with alignment and SHA-256 and links the output atomically.
+- `tools/eval/` — public full-vocabulary KLD evaluation harness (`public_corpus.json`, CPU float32 original runner, `eval_kld.py`); see [tools/eval/README.md](../tools/eval/README.md).
 - `tools/nemochonk_pack_audit.py` — `.strata` pack / release-directory auditor:
   - `--file PACK [--verify-sha256] [--json]`
   - `--release-dir DIR [--strict] [--verify-sha256] [--json]`

@@ -8,7 +8,20 @@ with the sibling tokenizer directory.
 ## Requirements
 
 - Python 3.10+ with `jinja2`
-- A built `ncx` executable (`--ncx PATH`, `STRATA_NCX`, or `ncx` in `PATH`)
+- A built `ncx` executable (`--ncx PATH`, `STRATA_NCX`, `ncx` in `PATH`, or `./build-nemochonk/ncx`)
+
+## Download packs
+
+Pre-built `.strata` packs and `tokenizer-serve/` are published on Hugging Face:
+[`DewDgiP/NemoChonk-Nano-95B-A7B-Preview-Strata-6gb`](https://huggingface.co/DewDgiP/NemoChonk-Nano-95B-A7B-Preview-Strata-6gb).
+
+```sh
+hf download DewDgiP/NemoChonk-Nano-95B-A7B-Preview-Strata-6gb \
+  --include "NemoChonk-Nano-95B-A7B-Speed.strata" \
+  --include "SHA256SUMS.txt" \
+  --include "tokenizer-serve/*" \
+  --local-dir models
+```
 
 ## Run
 
@@ -38,8 +51,10 @@ runs (one request at a time, serialized on the engine's line protocol).
 
 ## 1M context on a 6 GiB card (RTX 4050 Laptop)
 
-A 1M-token context needs KV offload (`--kv q8_0`, the default) plus offloading
-the BF16 indexer keys to host RAM + a VRAM ring (`--idx bf16-offload`):
+On 6 GiB VRAM, a 1M-token context needs KV offload (`--kv q8_0`, the default)
+plus offloading the BF16 indexer keys to host RAM + a VRAM ring
+(`--idx bf16-offload`). For `Quality` at `1m`, also pass `--park-mib 2048` on
+64 GB RAM to keep all remaining experts in RAM without SSD spillover:
 
 ```sh
 python3 -m server --model /path/to/NemoChonk-Nano-95B-A7B-Speed.strata \
@@ -53,7 +68,10 @@ retrieval/KLD on deep context.
 ## Endpoints
 
 - `POST /v1/chat/completions` — OpenAI Chat Completions, non-streaming JSON and
-  SSE (`stream: true`, `stream_options.include_usage`).
+  SSE (`stream: true`, `stream_options.include_usage`). When `stream: true`,
+  `delta.tool_calls[index].function.arguments` is streamed live as tokens are
+  generated (incomplete calls on `STOP`/truncation/invalid JSON are aborted
+  without emitting `finish_reason: "tool_calls"`).
 - `GET /v1/models` and `GET /v1/models/{id}` — includes the Strata/llama.cpp
   metadata fields (`meta.n_ctx`, `max_model_len`, `context_length`,
   `max_context_length`, `limit`, `architecture`), so clients such as `pi-strata`
@@ -92,4 +110,4 @@ python3 -m unittest server.tests.test_openai_server -v
 
 The tests use a synthetic tokenizer and a scripted fake engine to cover the
 tokenizer/chat template/output parser, the `ncx serve` protocol wrapper, and the
-HTTP/SSE endpoints. They do not need the 53 GB pack.
+HTTP/SSE endpoints. They do not need a `.strata` pack.
