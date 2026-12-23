@@ -46,15 +46,18 @@ def run_completion(
     cancel_event: threading.Event | None = None,
     tools: list[dict] | None = None,
     declared_only: bool = False,
+    stream_tools: bool = False,
     raw_ids: list[int] | None = None,
 ) -> Iterator[tuple]:
     """Yield ("reasoning"|"content", text), ("tool_call", index, id, name, args),
-    ("ping", progress) and finally ("finish", CompletionInfo).
+    ("tool_call_start", index, id, name), ("tool_call_args", index, fragment),
+    ("tool_call_done", index, id, name, args), ("ping", progress) and finally
+    ("finish", CompletionInfo).
 
     When `raw_ids` is passed, every generated token id is appended to it before any
     detokenization or output parsing, for malformed-call diagnostics.
     """
-    parser = OutputParser(tools=tools, declared_only=declared_only)
+    parser = OutputParser(tools=tools, declared_only=declared_only, stream_args=stream_tools)
     stop_filter = StopFilter(stops)
     detok = tokenizer.detokenizer()
     eos_id = tokenizer.ids.get("</s>")
@@ -62,6 +65,7 @@ def run_completion(
     stop_hit = False
     tool_calls_count = 0
     next_tool_index = 0
+    open_tool: tuple[int, str, str] | None = None
     reasoning_tokens = 0
     reporter = (
         ProgressReporter(
@@ -75,7 +79,7 @@ def run_completion(
     )
 
     def convert(events: list[tuple]) -> list[tuple]:
-        nonlocal tool_calls_count, next_tool_index
+        nonlocal tool_calls_count, next_tool_index, open_tool
         out: list[tuple] = []
         for event in events:
             if stop_filter.hit is not None:
@@ -93,6 +97,27 @@ def run_completion(
                     out.append(("content", safe))
                 if stop_filter.hit is not None:
                     break
+            elif kind == "tool_call_start":
+                held = stop_filter.flush()
+                if held:
+                    out.append(("content", held))
+                name = event[1]
+                call_id = f"call_{uuid.uuid4().hex[:24]}"
+                index = next_tool_index
+                next_tool_index += 1
+                open_tool = (index, call_id, name)
+                out.append(("tool_call_start", index, call_id, name))
+            elif kind == "tool_call_args":
+                if open_tool is not None and event[1]:
+                    out.append(("tool_call_args", open_tool[0], event[1]))
+            elif kind == "tool_call_done":
+                if open_tool is not None:
+                    index, call_id, name = open_tool
+                    open_tool = None
+                    tool_calls_count += 1
+                    out.append(("tool_call_done", index, call_id, name, event[2]))
+            elif kind == "tool_call_abort":
+                open_tool = None
             elif kind == "tool_call":
                 held = stop_filter.flush()
                 if held:
@@ -144,7 +169,7 @@ def run_completion(
                                 reporter.set_phase("thinking")
                             elif event[0] == "content":
                                 reporter.set_phase("answering")
-                            elif event[0] == "tool_call":
+                            elif event[0] in ("tool_call", "tool_call_start"):
                                 reporter.set_phase(f"writing a tool call: {event[1]}")
                     for delta in convert(events):
                         yield delta

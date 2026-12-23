@@ -972,6 +972,7 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
             cancel_event=cancel_event,
             tools=request.parser_tools if request.parser_tools is not None else request.tools,
             declared_only=True,
+            stream_tools=True,
             raw_ids=raw_ids,
         )
         sending = True
@@ -987,6 +988,26 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
                     self._write_sse_json(chunk({"reasoning_content": item[1]}))
                 elif kind == "content":
                     self._write_sse_json(chunk({"content": item[1]}))
+                elif kind == "tool_call_start":
+                    _, index, call_id, name = item
+                    self._write_sse_json(chunk({
+                        "tool_calls": [{
+                            "index": index,
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": ""},
+                        }]
+                    }))
+                elif kind == "tool_call_args":
+                    _, index, delta = item
+                    self._write_sse_json(chunk({
+                        "tool_calls": [{
+                            "index": index,
+                            "function": {"arguments": delta},
+                        }]
+                    }))
+                elif kind == "tool_call_done":
+                    continue
                 elif kind == "tool_call":
                     _, index, call_id, name, arguments = item
                     self._write_sse_json(chunk({

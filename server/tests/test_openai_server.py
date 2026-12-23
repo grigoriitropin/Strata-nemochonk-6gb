@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import random
 import socket
 import subprocess
 import sys
@@ -537,6 +538,106 @@ class OutputParserTests(unittest.TestCase):
         )
         events = merge_events(OutputParser(tools=["calc"], declared_only=True).feed(broken, final=True))
         self.assertEqual(events, [("content", broken)])
+
+    def test_stream_args_chunkings_and_equivalence(self) -> None:
+        sample = (
+            '[THINK]plan[/THINK]'
+            '[TOOL_CALLS]write_file[ARGS]'
+            '{"path":"a\\\\b/c.txt","content":"hello \\"world\\"\\nПривет \\u041f\\u0440\\u0438\\u0432\\u0435\\u0442!\\n",'
+            '"meta":{"nested":[1,{"k":"v"}],"ok":true}}'
+            '[TOOL_CALLS]noop[ARGS]{}'
+            '[TOOL_CALLS]calc[ARGS]{"items":[1,2,3],"note":"\\u0041\\\\u0042"}'
+        )
+        tools = ["write_file", "noop", "calc"]
+        nonstream = [
+            ev for ev in OutputParser(tools=tools, declared_only=True, stream_args=False).feed(sample, final=True)
+            if ev[0] == "tool_call"
+        ]
+        self.assertEqual(len(nonstream), 3)
+
+        def collect_stream(chunks: list[str]) -> tuple[list[tuple[str, str]], list[tuple]]:
+            p = OutputParser(tools=tools, declared_only=True, stream_args=True)
+            events: list[tuple] = []
+            for ch in chunks:
+                events.extend(p.feed(ch))
+            events.extend(p.finish())
+            completed: list[tuple[str, str]] = []
+            active_name: str | None = None
+            active_parts: list[str] = []
+            for ev in events:
+                if ev[0] == "tool_call_start":
+                    self.assertIsNone(active_name)
+                    active_name = ev[1]
+                    active_parts = []
+                elif ev[0] == "tool_call_args":
+                    self.assertIsNotNone(active_name)
+                    # Ensure an odd backslash escape or \uXXXX is never split mid-sequence.
+                    trailing_bs = len(ev[1]) - len(ev[1].rstrip("\\"))
+                    self.assertEqual(trailing_bs % 2, 0)
+                    active_parts.append(ev[1])
+                elif ev[0] == "tool_call_done":
+                    self.assertEqual(ev[1], active_name)
+                    glued = "".join(active_parts)
+                    self.assertEqual(glued, ev[2])
+                    completed.append((ev[1], glued))
+                    active_name = None
+                    active_parts = []
+                elif ev[0] == "tool_call_abort":
+                    self.fail(f"unexpected abort: {ev}")
+                elif ev[0] == "tool_call":
+                    completed.append((ev[1], ev[2]))
+            self.assertIsNone(active_name)
+            return completed, events
+
+        # 1-char, seeded random chunks, and whole string.
+        rng = random.Random(10532)
+        rand_chunks: list[str] = []
+        i = 0
+        while i < len(sample):
+            step = rng.randint(1, 7)
+            rand_chunks.append(sample[i:i + step])
+            i += step
+        for label, chunks in (("single_char", list(sample)), ("random", rand_chunks), ("whole", [sample])):
+            with self.subTest(chunking=label):
+                completed, _ = collect_stream(chunks)
+                self.assertEqual(len(completed), len(nonstream))
+                for (name_s, args_s), (_, name_n, args_n) in zip(completed, nonstream):
+                    self.assertEqual(name_s, name_n)
+                    self.assertEqual(json.loads(args_s), json.loads(args_n))
+
+        # Verify arguments start streaming before the closing brace arrives.
+        p = OutputParser(tools=["write_file"], declared_only=True, stream_args=True)
+        ev1 = p.feed('[TOOL_CALLS]write_file[ARGS]{"path":"f.py","content":"' + ("x" * 200))
+        self.assertTrue(any(e[0] == "tool_call_start" and e[1] == "write_file" for e in ev1))
+        self.assertTrue(any(e[0] == "tool_call_args" for e in ev1))
+        self.assertFalse(any(e[0] == "tool_call_done" for e in ev1))
+        ev2 = p.feed('"}', final=True)
+        self.assertTrue(any(e[0] == "tool_call_done" for e in ev2))
+
+    def test_stream_args_abort_on_truncated_or_broken_json(self) -> None:
+        cases = (
+            '[TOOL_CALLS]write_file[ARGS]{"path":"a.py","content":"unterminated',
+            '[TOOL_CALLS]write_file[ARGS]{"path":"a.py", broken}',
+            '[TOOL_CALLS]write_file[ARGS]{"bad": NaN}',
+            '[TOOL_CALLS]write_file[ARGS]{"a":[1,2]}',
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                p = OutputParser(tools=["write_file"], declared_only=True, stream_args=True)
+                events = p.feed(text, final=True)
+                if text.endswith("2]}"):
+                    self.assertTrue(any(e[0] == "tool_call_done" for e in events))
+                    self.assertFalse(any(e[0] == "tool_call_abort" for e in events))
+                else:
+                    self.assertFalse(any(e[0] == "tool_call_done" for e in events))
+                    self.assertFalse(any(e[0] == "tool_call" for e in events))
+                    self.assertTrue(any(e[0] == "tool_call_abort" for e in events))
+
+    def test_stream_args_undeclared_tool_stays_text(self) -> None:
+        raw = '[TOOL_CALLS]secret[ARGS]{"x":1}'
+        p = OutputParser(tools=["calc"], declared_only=True, stream_args=True)
+        events = p.feed(raw, final=True)
+        self.assertEqual(events, [("content", raw)])
 
     def test_stop_filter_holds_partial_match(self) -> None:
         sf = StopFilter(["STOP", "END"])
@@ -1207,7 +1308,7 @@ class HttpServerTests(unittest.TestCase):
 
     def test_streaming_tool_call(self) -> None:
         harness, tok = self.make_harness([])
-        tokens = tok.encode('[TOOL_CALLS]calc[ARGS]{"x":2}', parse_special=True)
+        tokens = tok.encode('[TOOL_CALLS]calc[ARGS]{"x":2,"label":"ok"}', parse_special=True)
         harness.close()
         harness, _tok = self.make_harness(tokens)
         status, events, done = harness.sse({
@@ -1223,11 +1324,86 @@ class HttpServerTests(unittest.TestCase):
             for e in events if e.get("choices")
             for tc in e["choices"][0]["delta"].get("tool_calls", [])
         ]
-        self.assertEqual(len(calls), 1)
+        self.assertGreaterEqual(len(calls), 2)
         self.assertEqual(calls[0]["index"], 0)
+        self.assertEqual(calls[0]["type"], "function")
         self.assertEqual(calls[0]["function"]["name"], "calc")
-        self.assertEqual(calls[0]["function"]["arguments"], '{"x": 2}')
+        self.assertEqual(calls[0]["function"]["arguments"], "")
+        for frag in calls[1:]:
+            self.assertEqual(frag["index"], 0)
+            self.assertNotIn("id", frag)
+            self.assertNotIn("type", frag)
+            self.assertNotIn("name", frag["function"])
+        glued = "".join(c["function"]["arguments"] for c in calls)
+        self.assertEqual(json.loads(glued), {"x": 2, "label": "ok"})
         self.assertEqual(events[-1]["choices"][0]["finish_reason"], "tool_calls")
+
+    def test_streaming_tool_call_matches_nonstream_and_handles_multiple(self) -> None:
+        raw = (
+            '[TOOL_CALLS]write_file[ARGS]{"path":"a.txt","text":"line1\\nline2 \\u041f"} '
+            '[TOOL_CALLS]noop[ARGS]{}'
+            '[TOOL_CALLS]calc[ARGS]{"nested":[{"a":1,"b":true}]}'
+        )
+        tools = [
+            {"type": "function", "function": {"name": n, "parameters": {"type": "object"}}}
+            for n in ("write_file", "noop", "calc")
+        ]
+        harness, tok = self.make_harness([])
+        tokens = tok.encode(raw, parse_special=True)
+        harness.close()
+        harness, _tok = self.make_harness(tokens)
+        ns_status, ns_body = harness.chat({"model": "m", "messages": [{"role": "user", "content": "go"}], "tools": tools})
+        self.assertEqual(ns_status, 200, ns_body)
+        ns_calls = ns_body["choices"][0]["message"]["tool_calls"]
+        self.assertEqual(len(ns_calls), 3)
+
+        st_status, events, done = harness.sse({
+            "model": "m",
+            "stream": True,
+            "messages": [{"role": "user", "content": "go"}],
+            "tools": tools,
+        })
+        self.assertEqual(st_status, 200)
+        self.assertTrue(done)
+        self.assertEqual(events[-1]["choices"][0]["finish_reason"], "tool_calls")
+        assembled: dict[int, dict[str, str]] = {}
+        for e in events:
+            if not e.get("choices"):
+                continue
+            for tc in e["choices"][0]["delta"].get("tool_calls", []):
+                idx = tc["index"]
+                if idx not in assembled:
+                    self.assertIn("id", tc)
+                    self.assertEqual(tc["type"], "function")
+                    assembled[idx] = {"name": tc["function"]["name"], "arguments": tc["function"]["arguments"]}
+                else:
+                    self.assertNotIn("id", tc)
+                    assembled[idx]["arguments"] += tc["function"]["arguments"]
+        self.assertEqual(len(assembled), 3)
+        for i, ns in enumerate(ns_calls):
+            self.assertEqual(assembled[i]["name"], ns["function"]["name"])
+            self.assertEqual(json.loads(assembled[i]["arguments"]), json.loads(ns["function"]["arguments"]))
+
+    def test_streaming_tool_call_aborts_on_truncated_or_broken_json(self) -> None:
+        tools = [{"type": "function", "function": {"name": "write_file", "parameters": {"type": "object"}}}]
+        for raw in (
+            '[TOOL_CALLS]write_file[ARGS]{"path":"a.py","content":"cut off',
+            '[TOOL_CALLS]write_file[ARGS]{"path":"a.py", broken}',
+        ):
+            with self.subTest(raw=raw):
+                harness, tok = self.make_harness([])
+                tokens = tok.encode(raw, parse_special=True)
+                harness.close()
+                harness, _tok = self.make_harness(tokens)
+                status, events, done = harness.sse({
+                    "model": "m",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "go"}],
+                    "tools": tools,
+                })
+                self.assertEqual(status, 200)
+                self.assertTrue(done)
+                self.assertNotEqual(events[-1]["choices"][0]["finish_reason"], "tool_calls")
 
     def test_tool_calls_are_filtered_by_tool_choice_and_declared_tools(self) -> None:
         raw_call = '[TOOL_CALLS]calc[ARGS]{"x":1}'

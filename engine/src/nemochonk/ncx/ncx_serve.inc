@@ -23,6 +23,8 @@
 static constexpr int kNcxTokEos = 2;       // </s>
 static constexpr int kNcxTokInst = 3;      // [INST]
 static constexpr int kNcxTokInstEnd = 4;   // [/INST]
+static constexpr int kNcxTokThink = 34;    // [THINK]
+static constexpr int kNcxTokThinkEnd = 35; // [/THINK]
 
 struct NcxServeOpts {
     bool prefix_cache = true;
@@ -107,6 +109,7 @@ struct NcxParked {
     std::vector<NcxCkpt> cks;    // running-state checkpoints valid for this parked KV image
     std::vector<uint8_t> kv;     // per DSA layer in e.L order: K[0,L) then V[0,L) (kv row bytes each)
     std::vector<uint8_t> ik;     // per DSA layer in e.L order: indexer keys[0,L)
+    int prompt_len = 0;          // token length of the turn's prompt so thinking-turn follow-ups supersede prior snapshots (#10551)
     uint64_t used = 0;
     uint64_t bytes = 0;
 };
@@ -116,6 +119,16 @@ static int ncx_prefix_split_pos(const int* ids, int prompt_len, int reused) {
     for (int i = prompt_len - 2; i > reused; --i)
         if (ids[i] == kNcxTokEos || ids[i] == kNcxTokInstEnd) return i + 1;
     return -1;
+}
+
+// If the prompt ends with trailing [THINK] (34) / [/THINK] (35) tokens (e.g. reasoning_effort=none),
+// split right before them so we save a checkpoint at [/INST] for multi-turn follow-ups that strip thinking (#10551).
+static int ncx_think_tail_pos(const int* ids, int prompt_len, int reused) {
+    if (!ids || prompt_len < 18) return -1;
+    int pt = prompt_len;
+    if (pt > 0 && ids[pt - 1] == kNcxTokThinkEnd) --pt;
+    if (pt > 0 && ids[pt - 1] == kNcxTokThink) --pt;
+    return (pt < prompt_len && pt > reused && pt >= 16) ? pt : -1;
 }
 
 static int ncx_root_pos(const std::vector<int>& ids, int root_min) {
@@ -228,6 +241,7 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
     std::vector<NcxCkpt> cks;
     std::vector<int> live;       // active tokens [0, e.pos)
     std::vector<int> kv_tokens;  // physical KV/indexer token per position (-1 unknown)
+    int live_prompt_len = 0;     // prompt length of the live conversation's most recent turn (#10551)
     uint64_t clock = 0;
     std::list<NcxParked> parked;
     uint64_t parked_bytes = 0;
@@ -402,6 +416,21 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
             restore_cks();
             return false;
         }
+        // Drop any superseded snapshot of the same conversation (strict prefix of full toks OR strict prefix of its prompt_len
+        // when the prior turn ended with a thinking block that follow-up turns stripped, #10551; never evict `protect`).
+        for (auto it = parked.begin(); it != parked.end();) {
+            const bool strict_full = it->toks.size() < L &&
+                                     ncx_lcp(it->toks, live, it->toks.size()) == it->toks.size();
+            const size_t plen = (it->prompt_len > 0) ? (size_t)it->prompt_len : 0;
+            const bool strict_prompt = plen > 0 && plen < L && plen <= it->toks.size() &&
+                                       ncx_lcp(it->toks, live, plen) == plen;
+            if ((!protect || &*it != protect) && (strict_full || strict_prompt)) {
+                parked_bytes -= it->bytes;
+                it = parked.erase(it);
+            } else {
+                ++it;
+            }
+        }
         if (parked_bytes + need > park_budget) {
             const uint64_t need_free = parked_bytes + need - park_budget;
             uint64_t can_free = 0;
@@ -448,6 +477,7 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
                 CK(cudaMemcpy(entry.ik.data() + j * ik_L, d.ikc, ik_L, cudaMemcpyDeviceToHost));
             }
         }
+        entry.prompt_len = (live_prompt_len > 0 && (size_t)live_prompt_len <= L) ? live_prompt_len : (int)L;
         entry.used = ++clock;
         entry.bytes = (uint64_t)entry.toks.capacity() * sizeof(int) +
                       (uint64_t)entry.kv.capacity() + (uint64_t)entry.ik.capacity();
@@ -489,10 +519,12 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
         cks.clear();
         if (take) {
             parked_bytes -= it->bytes;
+            live_prompt_len = it->prompt_len;
             cks = std::move(it->cks);
             parked.erase(it);
             for (auto& c : cks) if (c.toks.size() == R) { c.used = ++clock; break; }
         } else {
+            live_prompt_len = (int)R;
             NcxCkpt cp = chosen;
             cp.used = ++clock;
             cks.push_back(std::move(cp));
@@ -615,6 +647,7 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
             live.clear();
             cks.clear();
             kv_tokens.clear();
+            live_prompt_len = 0;
             reused = 0;
         };
         if (pre == Src::Live) {
@@ -666,7 +699,9 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
 
         // ---- prefill ----
         const int n = (int)ids.size();
+        live_prompt_len = n;
         const int split_pos = prefix_cache ? ncx_prefix_split_pos(ids.data(), n, reused) : -1;
+        const int pre_tail = prefix_cache ? ncx_think_tail_pos(ids.data(), n, reused) : -1;
         const int root_at = prefix_cache && reused == 0 ? ncx_root_pos(ids, ckpt_root_min) : -1;
         int o = reused;
         bool stopped = false;
@@ -685,6 +720,7 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
             }
             if (root_at > o && root_at < next_cut) next_cut = root_at;
             if (split_pos > o && split_pos < next_cut) next_cut = split_pos;
+            if (pre_tail > o && pre_tail < next_cut) next_cut = pre_tail;
             int T = std::min(ppc, n - o);
             if (o + T > next_cut) T = next_cut - o;
             if (ppc > tmax && T <= 8 && o + T < n) {
@@ -704,7 +740,7 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
             live.insert(live.end(), ids.begin() + o, ids.begin() + o + T);
             o += T;
             if (o == n) e.logits(T - 1, 1);
-            if (o < n && ((ckpt_every > 0 && o % ckpt_every == 0) || o == root_at || o == split_pos))
+            if (o < n && ((ckpt_every > 0 && o % ckpt_every == 0) || o == root_at || o == split_pos || o == pre_tail))
                 add_ckpt(root_at > 0 && o == root_at, -1);
             const double nw = now_s();
             if (nw - last_pp > 0.25 || o == n) {

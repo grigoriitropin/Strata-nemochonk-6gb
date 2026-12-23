@@ -99,6 +99,27 @@ def _scan_balanced(s: str, open_ch: str, close_ch: str) -> int:
     return -1
 
 
+def _incomplete_escape_tail(s: str) -> int:
+    """Characters to hold back at the end of an open JSON string so a `\\uXXXX` escape is not split across chunks."""
+    n = len(s)
+    start = max(0, n - 5)
+    for idx in range(n - 1, start - 1, -1):
+        if s[idx] == "\\":
+            bs = 0
+            j = idx
+            while j >= 0 and s[j] == "\\":
+                bs += 1
+                j -= 1
+            if bs % 2 == 1:
+                tail = s[idx + 1:]
+                if not tail:
+                    return 1
+                if tail[0] == "u" and len(tail) < 5 and all(c in "0123456789abcdefABCDEF" for c in tail[1:]):
+                    return n - idx
+            break
+    return 0
+
+
 class OutputParser:
     """Stateful NemoChonk output parser.
 
@@ -107,16 +128,27 @@ class OutputParser:
       ("reasoning", text)
       ("content", text)
       ("tool_call", name, canonical_json_arguments)
+      ("tool_call_start", name)                   # only when stream_args=True
+      ("tool_call_args", json_fragment)           # only when stream_args=True
+      ("tool_call_done", name, raw_json)          # only when stream_args=True
+      ("tool_call_abort", raw_text)               # only when stream_args=True
     """
 
     def __init__(self, *, max_args_chars: int = MAX_ARGS_CHARS,
-                 tools: Any = None, declared_only: bool = False):
-        self.state = "text"  # text | think | name | args | array
+                 tools: Any = None, declared_only: bool = False,
+                 stream_args: bool = False):
+        self.state = "text"  # text | think | name | args | args_stream | array
         self.buf = ""
         self.name = ""
         self.calls = 0
         self.max_args_chars = max_args_chars
+        self.stream_args = bool(stream_args)
         self._call_text = ""
+        self._s_raw = ""
+        self._s_depth = 0
+        self._s_in_str = False
+        self._s_esc = False
+        self._s_sent = 0
         self._stream_pos = 0
         self._genuine_calls: list[int] = []
         self.declared_only = bool(declared_only)
@@ -244,6 +276,8 @@ class OutputParser:
             return self._step_name(out, final)
         if state == "args":
             return self._step_args(out, final)
+        if state == "args_stream":
+            return self._step_args_stream(out, final)
         if state == "array":
             return self._step_array(out, final)
         return False
@@ -296,7 +330,29 @@ class OutputParser:
         self._abort(out)
         return True
 
+    def _reset_stream(self) -> None:
+        self._s_raw, self._s_depth, self._s_in_str, self._s_esc, self._s_sent = "", 0, False, False, 0
+
     def _step_args(self, out: list[tuple], final: bool) -> bool:
+        if self.stream_args and self._callable(self.name.strip()):
+            ws = 0
+            while ws < len(self.buf) and self.buf[ws].isspace():
+                ws += 1
+            if ws < len(self.buf) and self.buf[ws] == "{":
+                j = ws + 1
+                while j < len(self.buf) and self.buf[j].isspace():
+                    j += 1
+                if j >= len(self.buf):
+                    if not final:
+                        return False
+                elif self.buf[j] == '"':
+                    # #10532: `[ARGS]{"...` begins a non-empty JSON object: announce the call and stream its JSON arguments incrementally.
+                    self._call_text += self.buf[:ws]
+                    self.buf = self.buf[ws:]
+                    self._reset_stream()
+                    self.state = "args_stream"
+                    out.append(("tool_call_start", self.name.strip()))
+                    return True
         end = _scan_balanced(self.buf, "{", "}")
         if end == -2:
             stripped = self.buf.lstrip()
@@ -337,6 +393,58 @@ class OutputParser:
             return True
         self._emit(out, json.dumps(obj, ensure_ascii=False, allow_nan=False), raw_full)
         return True
+
+    def _step_args_stream(self, out: list[tuple], final: bool) -> bool:
+        buf = self.buf
+        for k, c in enumerate(buf):
+            if self._s_in_str:
+                if self._s_esc:
+                    self._s_esc = False
+                elif c == "\\":
+                    self._s_esc = True
+                elif c == '"':
+                    self._s_in_str = False
+            elif c == '"':
+                self._s_in_str = True
+            elif c in "{[":
+                self._s_depth += 1
+            elif c in "}]":
+                self._s_depth -= 1
+                if self._s_depth == 0:
+                    self._s_raw += buf[:k + 1]
+                    self.buf = buf[k + 1:]
+                    raw = self._s_raw
+                    ok = False
+                    if c == "}":
+                        try:
+                            ok = isinstance(_strict_json_loads(raw), dict)
+                        except ValueError:
+                            ok = False
+                    name = self.name.strip()
+                    if ok:
+                        tail = raw[self._s_sent:]
+                        if tail:
+                            out.append(("tool_call_args", tail))
+                        out.append(("tool_call_done", name, raw))
+                        self.calls += 1
+                    else:
+                        out.append(("tool_call_abort", self._call_text + raw))
+                    self._reset_stream()
+                    self.state, self.name, self._call_text = "text", "", ""
+                    return True
+        self._s_raw += buf
+        self.buf = ""
+        if len(self._s_raw) > self.max_args_chars or final:
+            out.append(("tool_call_abort", self._call_text + self._s_raw))
+            self._reset_stream()
+            self.state, self.name, self._call_text = "text", "", ""
+            return False
+        hold = _incomplete_escape_tail(self._s_raw) if self._s_in_str else 0
+        safe_end = len(self._s_raw) - hold
+        if safe_end > self._s_sent:
+            out.append(("tool_call_args", self._s_raw[self._s_sent:safe_end]))
+            self._s_sent = safe_end
+        return False
 
     def _emit(self, out: list[tuple], args_json: str, raw_text: str = "") -> None:
         name = self.name.strip()
