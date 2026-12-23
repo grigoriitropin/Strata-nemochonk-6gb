@@ -26,7 +26,7 @@ import traceback
 import urllib.parse
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -220,7 +220,13 @@ def resolve_ncx_path(override: str | None) -> Path:
     found = shutil.which("ncx")
     if found:
         return Path(found).resolve()
-    raise ConfigError("ncx executable not found; pass --ncx PATH or set STRATA_NCX")
+    repo_default = Path(__file__).resolve().parent.parent / "build-nemochonk" / "ncx"
+    if repo_default.is_file():
+        return repo_default.resolve()
+    raise ConfigError(
+        "ncx executable not found; pass --ncx PATH, set STRATA_NCX, "
+        "put ncx in PATH, or build ./build-nemochonk/ncx"
+    )
 
 
 def _integer(value: Any, name: str) -> int:
@@ -1130,6 +1136,105 @@ def _positive_float(text: str) -> float:
     return value
 
 
+def _nonnegative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a non-negative integer") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative integer")
+    return parsed
+
+
+def _parse_ctx(value: str) -> int:
+    s = value.strip().lower()
+    mult = 1
+    if s.endswith("k"):
+        mult = 1024
+        s = s[:-1]
+    elif s.endswith("m"):
+        mult = 1024 * 1024
+        s = s[:-1]
+    try:
+        parsed = int(s)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "must be a positive integer or shorthand like 8k, 512k, 1m"
+        ) from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed * mult
+
+
+def _env_flag_enabled(value: str | None) -> bool:
+    if value is None:
+        return False
+    s = value.lstrip()
+    sign = 1
+    if s[:1] in ("+", "-"):
+        sign = -1 if s[0] == "-" else 1
+        s = s[1:]
+    digits = []
+    for ch in s:
+        if ch.isdigit():
+            digits.append(ch)
+        else:
+            break
+    if not digits:
+        return False
+    return sign * int("".join(digits)) != 0
+
+
+def resolve_kv_idx_env(
+    kv: str | None,
+    idx: str | None,
+    base_env: Mapping[str, str] | None = None,
+) -> tuple[dict[str, str], list[str]]:
+    env = dict(os.environ if base_env is None else base_env)
+    warnings: list[str] = []
+
+    if kv == "q8_0":
+        env["NCX_KV_OFFLOAD"] = "1"
+        env["NCX_KV_TYPE"] = "q8_0"
+    elif kv == "bf16":
+        env["NCX_KV_OFFLOAD"] = "1"
+        env["NCX_KV_TYPE"] = "bf16"
+    elif kv == "vram":
+        env["NCX_KV_OFFLOAD"] = "0"
+        env["NCX_KV_TYPE"] = "bf16"
+    elif kv is None:
+        if "NCX_KV_OFFLOAD" not in env:
+            env["NCX_KV_OFFLOAD"] = "1"
+        if "NCX_KV_TYPE" not in env:
+            env["NCX_KV_TYPE"] = "q8_0" if _env_flag_enabled(env["NCX_KV_OFFLOAD"]) else "bf16"
+    else:
+        raise ConfigError(f"unsupported --kv value: {kv!r} (expected vram, bf16, or q8_0)")
+
+    if idx == "bf16":
+        env["NCX_IDX_TYPE"] = "bf16"
+        env["NCX_IDX_OFFLOAD"] = "0"
+    elif idx == "bf16-offload":
+        env["NCX_IDX_TYPE"] = "bf16"
+        env["NCX_IDX_OFFLOAD"] = "1"
+    elif idx == "q8_0":
+        env["NCX_IDX_TYPE"] = "q8_0"
+        env["NCX_IDX_OFFLOAD"] = "0"
+    elif idx is None:
+        if "NCX_IDX_TYPE" not in env:
+            env["NCX_IDX_TYPE"] = "bf16"
+        if "NCX_IDX_OFFLOAD" not in env:
+            env["NCX_IDX_OFFLOAD"] = "0"
+    else:
+        raise ConfigError(f"unsupported --idx value: {idx!r} (expected bf16, bf16-offload, or q8_0)")
+
+    if not _env_flag_enabled(env.get("NCX_KV_OFFLOAD")):
+        warnings.append(
+            "conversation parking is disabled when KV cache is in VRAM "
+            "(requires KV offload: --kv q8_0 or --kv bf16)"
+        )
+    return env, warnings
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python3 -m server",
@@ -1137,21 +1242,53 @@ def build_parser() -> argparse.ArgumentParser:
             "Minimal OpenAI-compatible HTTP endpoint for NemoChonk .strata packs "
             "(launches and wraps ncx serve)"
         ),
+        epilog=(
+            "Examples:\n"
+            "  512K (defaults: --ctx 524288 --kv q8_0 --idx bf16 --park-mib 4096):\n"
+            "    python3 -m server --model /path/to/NemoChonk-Nano-95B-A7B-Speed.strata\n\n"
+            "  1M on 6 GiB VRAM (BF16 indexer offloaded to RAM+VRAM ring):\n"
+            "    python3 -m server --model /path/to/NemoChonk-Nano-95B-A7B-Speed.strata "
+            "--ctx 1m --idx bf16-offload --tmax 1024\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--model", required=True, help="path to a NemoChonk .strata pack")
-    parser.add_argument("--ctx", type=_positive_int, default=8192, help="context window for ncx serve (default 8192)")
-    parser.add_argument("--tmax", type=_positive_int, default=None, help="prefill chunk maximum (ncx --tmax)")
-    parser.add_argument("--cpu-experts", type=_positive_int, default=None, help="CPU expert worker count (ncx --cpu-experts)")
-    parser.add_argument("--ncx", default=None, help="path to the ncx executable (default: STRATA_NCX or PATH)")
-    parser.add_argument("--tokenizer", default=None, help="tokenizer-serve directory (default: sibling of the pack)")
-    parser.add_argument("--model-id", default=None, help="model id reported by /v1/models (default: pack file stem)")
-    parser.add_argument("--host", default="127.0.0.1", help="HTTP bind address (default 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=8080, help="HTTP port (default 8080)")
-    parser.add_argument("--ready-timeout", type=_positive_float, default=DEFAULT_READY_TIMEOUT_S,
-                        help="seconds to wait for the engine READY line (default 1800)")
-    parser.add_argument("--ncx-arg", action="append", default=[], metavar="ARG",
-                        help="extra argument forwarded verbatim to ncx serve (repeatable)")
-    parser.add_argument("--raw-output-dir", default=None, metavar="DIR",
+    g_model = parser.add_argument_group("model & context")
+    g_model.add_argument("--model", required=True, help="path to a NemoChonk .strata pack")
+    g_model.add_argument("--ctx", type=_parse_ctx, default=524288,
+                         help="context window for ncx serve; accepts 8k, 512k, 1m (default: 524288 / 512k)")
+    g_model.add_argument("--tokenizer", default=None, help="tokenizer-serve directory (default: sibling of the pack)")
+    g_model.add_argument("--model-id", default=None, help="model id reported by /v1/models (default: pack file stem)")
+
+    g_mem = parser.add_argument_group("KV cache & indexer")
+    g_mem.add_argument("--kv", choices=("vram", "bf16", "q8_0"), default=None,
+                       help="KV cache mode: q8_0 (RAM offload, Q8_0), bf16 (RAM offload, BF16), "
+                            "or vram (no offload; disables parking) (default: q8_0; respects NCX_KV_* if unset)")
+    g_mem.add_argument("--idx", choices=("bf16", "bf16-offload", "q8_0"), default=None,
+                       help="DSA indexer key cache mode: bf16 (VRAM), bf16-offload (RAM+VRAM ring), "
+                            "or q8_0 (VRAM, lossy) (default: bf16; respects NCX_IDX_* if unset)")
+
+    g_park = parser.add_argument_group("conversation parking")
+    g_park.add_argument("--park-mib", type=_nonnegative_int, default=4096,
+                        help="host RAM budget in MiB for parked conversations; 0 disables (default: 4096)")
+    g_park.add_argument("--park-min-tokens", type=_nonnegative_int, default=1024,
+                        help="minimum conversation length in tokens before parking (default: 1024)")
+
+    g_eng = parser.add_argument_group("engine")
+    g_eng.add_argument("--ncx", default=None,
+                       help="path to the ncx executable (default: STRATA_NCX, PATH, or ./build-nemochonk/ncx)")
+    g_eng.add_argument("--tmax", type=_positive_int, default=None,
+                       help="prefill chunk maximum (ncx --tmax; default: 512 on <10 GiB GPUs)")
+    g_eng.add_argument("--cpu-experts", type=_positive_int, default=None,
+                       help="CPU expert worker count (ncx --cpu-experts)")
+    g_eng.add_argument("--ready-timeout", type=_positive_float, default=DEFAULT_READY_TIMEOUT_S,
+                       help="seconds to wait for the engine READY line (default: 1800)")
+    g_eng.add_argument("--ncx-arg", action="append", default=[], metavar="ARG",
+                       help="extra argument forwarded verbatim to ncx serve (repeatable; use --ncx-arg=--flag)")
+
+    g_http = parser.add_argument_group("HTTP & debug")
+    g_http.add_argument("--host", default="127.0.0.1", help="HTTP bind address (default: 127.0.0.1)")
+    g_http.add_argument("--port", type=int, default=8080, help="HTTP port (default: 8080)")
+    g_http.add_argument("--raw-output-dir", default=None, metavar="DIR",
                         help="write each request's raw generated token ids and decoded text "
                              "(before output parsing) to DIR/<request-id>.json")
     return parser
@@ -1180,6 +1317,7 @@ def main(argv: list[str] | None = None) -> int:
         model_path = resolve_model_path(args.model)
         tokenizer_dir = resolve_tokenizer_dir(model_path, args.tokenizer)
         ncx_path = resolve_ncx_path(args.ncx)
+        engine_env, env_warnings = resolve_kv_idx_env(args.kv, args.idx)
         tokenizer = Tokenizer(tokenizer_dir)
         renderer = ChatRenderer(
             tokenizer_dir / "chat_template.jinja",
@@ -1188,14 +1326,24 @@ def main(argv: list[str] | None = None) -> int:
     except (ConfigError, TokenizerError, ChatError) as exc:
         sys.stderr.write(f"server: error: {exc}\n")
         return 2
+    for warning in env_warnings:
+        if args.park_mib == 0 and "parking" in warning:
+            continue
+        log(f"[strata-openai] warning: {warning}")
     model_id = args.model_id or model_path.stem
+    ncx_extra_args = [
+        "--park-mib", str(args.park_mib),
+        "--park-min-tokens", str(args.park_min_tokens),
+        *args.ncx_arg,
+    ]
     engine = NcxServeEngine(
         ncx_path,
         model_path,
         args.ctx,
         tmax=args.tmax,
         cpu_experts=args.cpu_experts,
-        extra_args=list(args.ncx_arg),
+        extra_args=ncx_extra_args,
+        env=engine_env,
         ready_timeout=args.ready_timeout,
         log=log,
     )

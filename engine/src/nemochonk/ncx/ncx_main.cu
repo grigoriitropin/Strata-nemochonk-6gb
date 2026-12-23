@@ -8492,8 +8492,68 @@ static int ncx_vmmtest() {
 
 #include "ncx_pptest.inc"
 
+static void print_ncx_help(FILE* fp) {
+    std::fprintf(fp,
+        "ncx %s - NemoChonk .strata runtime\n"
+        "\n"
+        "Usage:\n"
+        "  ncx <command> [options]\n"
+        "  ncx --help | -h | help\n"
+        "  ncx --version | -v\n"
+        "\n"
+        "Commands:\n"
+        "  serve       Run line-protocol server on stdin/stdout (also --serve)\n"
+        "  plan        Print VRAM/RAM allocation plan JSON\n"
+        "  info        Print pack metadata (also --info FILE [--kv])\n"
+        "  run         Run single prompt (--ids ... --gen N)\n"
+        "  golden      Dump golden logits/top-k (--prompts FILE --out FILE [--full-logits-out FILE])\n"
+        "  dumptaps    Dump intermediate layer taps (--taps DIR)\n"
+        "  calib       Dump calibration activations (--calib-trunk --calib-layers ...)\n"
+        "  s5check     Verify Section 5 golden codec vectors in a pack\n"
+        "  codeccheck  Run codec decoder/GEMV self-test (no model)\n"
+        "  idxcheck    Run DSA indexer top-k check\n"
+        "  pptest      Run INT8 MMA trunk prefill test (no model)\n"
+        "  gbench      Run trunk GEMV microbench (no model)\n"
+        "\n"
+        "Common options:\n"
+        "  --model PACK              Path to .strata pack\n"
+        "  --ctx N                   Context window in tokens (default: 8192)\n"
+        "  --tmax N                  Max prefill chunk (default: 512 on <10 GiB GPUs)\n"
+        "  --cpu-experts N           CPU expert worker threads (default: auto)\n"
+        "  --vram-gib X              Cap usable VRAM in GiB\n"
+        "  --vram-reserve-mib X      Reserved VRAM headroom in MiB (default: 64)\n"
+        "  --ram-gib X               Override host RAM budget in GiB\n"
+        "  --gpu-actual              plan: probe actual free VRAM on GPU 0\n"
+        "  --gpu-total-gib X         plan: assume GPU total VRAM in GiB\n"
+        "  --taps golden|tkbench     plan: include golden or tkbench buffers\n"
+        "\n"
+        "Serve / prefix-cache options:\n"
+        "  --prefix-cache 0|1        Enable prefix cache (default: 1)\n"
+        "  --max-ckpts N             Max live checkpoints (default: 12)\n"
+        "  --ckpt-every N            Checkpoint stride in tokens (default: 4096)\n"
+        "  --ckpt-root-min N         Min tokens before root checkpoint (default: 2048)\n"
+        "  --park-mib N              RAM budget for parked conversations, 0=off (default: 2048)\n"
+        "  --park-min-tokens N       Min tokens before parking (default: 1024)\n"
+        "\n"
+        "Key environment variables:\n"
+        "  NCX_KV_OFFLOAD=0|1        Keep KV history in pinned RAM (default: 0; required for parking)\n"
+        "  NCX_KV_TYPE=bf16|q8_0     Offloaded KV precision (default: bf16; q8_0 needs offload=1)\n"
+        "  NCX_IDX_TYPE=bf16|q8_0    DSA indexer key precision (default: bf16)\n"
+        "  NCX_IDX_OFFLOAD=0|1       BF16 indexer RAM+VRAM ring offload (default: 0)\n"
+        "  NCX_KV_CACHE_TOKENS=N     VRAM ring tokens for KV offload (default: 512)\n"
+        "  NCX_IDX_CACHE_TOKENS=N    VRAM ring tokens for indexer offload (default: 512)\n"
+        "  NCX_CPU_EXPERTS=N         Override CPU expert thread count (0=GPU-only)\n"
+        "  NCX_ELASTIC_KV=0|1        VMM elastic KV arena (default: 0)\n"
+        "  NCX_PLAN_DETAIL=1         Include detailed buffer map in plan JSON\n",
+        NCX_VERSION);
+}
+
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|codeccheck|run|golden|dumptaps --model PACK ...\n"); return 1; }
+    if (argc < 2) { print_ncx_help(stderr); return 1; }
+    {
+        const std::string a1 = argv[1];
+        if (a1 == "--help" || a1 == "-h" || a1 == "help") { print_ncx_help(stdout); return 0; }
+    }
     {   // host wake-up policy of the per-layer router sync (NCX_SCHED=auto|spin|yield|block; spin measured no faster on the 3090 box)
         const char* sv = std::getenv("NCX_SCHED");
         const std::string sm = sv ? sv : "auto";

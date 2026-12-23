@@ -366,6 +366,81 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 resolve_model_path(str(tmp / "missing.strata"))
 
+    def test_kv_idx_defaults_flags_and_env(self) -> None:
+        from server.openai_server import build_parser, resolve_kv_idx_env
+
+        # Defaults when neither flag nor env is set.
+        env, warnings = resolve_kv_idx_env(None, None, {})
+        self.assertEqual(env["NCX_KV_OFFLOAD"], "1")
+        self.assertEqual(env["NCX_KV_TYPE"], "q8_0")
+        self.assertEqual(env["NCX_IDX_TYPE"], "bf16")
+        self.assertEqual(env["NCX_IDX_OFFLOAD"], "0")
+        self.assertEqual(warnings, [])
+
+        # Existing env is preserved when flags are omitted.
+        env, warnings = resolve_kv_idx_env(
+            None, None, {"NCX_KV_OFFLOAD": "0", "NCX_IDX_OFFLOAD": "1"}
+        )
+        self.assertEqual(env["NCX_KV_OFFLOAD"], "0")
+        self.assertEqual(env["NCX_KV_TYPE"], "bf16")
+        self.assertEqual(env["NCX_IDX_TYPE"], "bf16")
+        self.assertEqual(env["NCX_IDX_OFFLOAD"], "1")
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("parking", warnings[0])
+
+        # Explicit flags override env.
+        base = {
+            "NCX_KV_OFFLOAD": "0",
+            "NCX_KV_TYPE": "bf16",
+            "NCX_IDX_TYPE": "q8_0",
+            "NCX_IDX_OFFLOAD": "1",
+        }
+        env, warnings = resolve_kv_idx_env("q8_0", "bf16-offload", base)
+        self.assertEqual(env["NCX_KV_OFFLOAD"], "1")
+        self.assertEqual(env["NCX_KV_TYPE"], "q8_0")
+        self.assertEqual(env["NCX_IDX_TYPE"], "bf16")
+        self.assertEqual(env["NCX_IDX_OFFLOAD"], "1")
+        self.assertEqual(warnings, [])
+
+        # --kv vram turns offload off and warns about parking.
+        env, warnings = resolve_kv_idx_env("vram", "q8_0", {"NCX_KV_OFFLOAD": "1", "NCX_KV_TYPE": "q8_0"})
+        self.assertEqual(env["NCX_KV_OFFLOAD"], "0")
+        self.assertEqual(env["NCX_KV_TYPE"], "bf16")
+        self.assertEqual(env["NCX_IDX_TYPE"], "q8_0")
+        self.assertEqual(env["NCX_IDX_OFFLOAD"], "0")
+        self.assertEqual(len(warnings), 1)
+
+        # Help advertises the defaults clearly.
+        help_text = build_parser().format_help()
+        self.assertIn("--kv {vram,bf16,q8_0}", help_text)
+        self.assertIn("default: q8_0", help_text)
+        self.assertIn("--idx {bf16,bf16-offload,q8_0}", help_text)
+        self.assertIn("default: bf16", help_text)
+        self.assertIn("--park-mib", help_text)
+        self.assertIn("default: 4096", help_text)
+        self.assertIn("--park-min-tokens", help_text)
+        self.assertIn("default: 1024", help_text)
+
+        # Parking defaults and overrides parse cleanly.
+        parsed = build_parser().parse_args(["--model", "m.strata"])
+        self.assertEqual(parsed.park_mib, 4096)
+        self.assertEqual(parsed.park_min_tokens, 1024)
+        parsed = build_parser().parse_args(
+            ["--model", "m.strata", "--park-mib", "0", "--park-min-tokens", "256"]
+        )
+        self.assertEqual(parsed.park_mib, 0)
+        self.assertEqual(parsed.park_min_tokens, 256)
+
+        # --ctx accepts k/m shorthand (1024-based) as well as plain integers.
+        self.assertEqual(build_parser().parse_args(["--model", "m.strata", "--ctx", "8k"]).ctx, 8192)
+        self.assertEqual(build_parser().parse_args(["--model", "m.strata", "--ctx", "512K"]).ctx, 524288)
+        self.assertEqual(build_parser().parse_args(["--model", "m.strata", "--ctx", "1m"]).ctx, 1048576)
+        self.assertEqual(build_parser().parse_args(["--model", "m.strata", "--ctx", "32768"]).ctx, 32768)
+        with self.assertRaises(SystemExit):
+            build_parser().parse_args(["--model", "m.strata", "--ctx", "0k"])
+        with self.assertRaises(SystemExit):
+            build_parser().parse_args(["--model", "m.strata", "--ctx", "abc"])
+
 
 class ProgressReporterTests(unittest.TestCase):
     def test_prefill_decode_and_done_lines(self) -> None:

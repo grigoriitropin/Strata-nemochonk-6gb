@@ -12,14 +12,24 @@ with the sibling tokenizer directory.
 
 ## Run
 
+Defaults are tuned for 6 GiB VRAM serving: `--ctx 524288` (`512k`), `--kv q8_0`,
+`--idx bf16`, `--park-mib 4096`, `--park-min-tokens 1024`, `--host 127.0.0.1`,
+`--port 8080`. The `ncx` binary is looked up via `--ncx`, `STRATA_NCX`, `PATH`,
+and finally `./build-nemochonk/ncx`.
+
 ```sh
-python3 -m server --model /path/to/NemoChonk-Nano-95B-A7B-Native-S6.strata \
-  --ncx /path/to/ncx --ctx 8192 --host 127.0.0.1 --port 8080
+python3 -m server --model /path/to/NemoChonk-Nano-95B-A7B-Speed.strata
 ```
 
 By default the tokenizer directory is taken from `tokenizer-serve/` (or
 `tokenizer/`) next to the `.strata` pack; override it with `--tokenizer DIR`.
 The model id defaults to the pack's file stem; override it with `--model-id ID`.
+`--ctx` accepts plain integers or `k`/`m` shorthand (`8k`, `512k`, `1m`).
+
+If you omit `--kv` / `--idx`, existing `NCX_KV_*` / `NCX_IDX_*` environment
+variables are preserved. Explicit flags always override env. Setting `--kv vram`
+turns KV offload off and disables conversation parking (with a warning unless
+`--park-mib 0`).
 
 The engine starts loading immediately. `GET /health` answers `{"status":"loading"}`
 while it loads, `{"status":"ok"}` once `ncx serve` printed `READY`, and HTTP 503
@@ -28,19 +38,17 @@ runs (one request at a time, serialized on the engine's line protocol).
 
 ## 1M context on a 6 GiB card (RTX 4050 Laptop)
 
-A 1M-token context needs the INT8 indexer plus KV offload to host RAM; the
-default BF16 KV path puts 10 GiB in VRAM and does not fit. Set the ncx modes in
-the server's environment and give ncx the 1024-token prefill chunk:
+A 1M-token context needs KV offload (`--kv q8_0`, the default) plus offloading
+the BF16 indexer keys to host RAM + a VRAM ring (`--idx bf16-offload`):
 
 ```sh
-NCX_KV_OFFLOAD=1 NCX_IDX_TYPE=q8_0 NCX_KV_TYPE=q8_0 \
-python3 -m server --model /path/to/NemoChonk-Nano-95B-A7B-Native-S6.strata \
-  --ncx ./build-nemochonk/ncx --ctx 1048576 --tmax 1024 --port 8080
+python3 -m server --model /path/to/NemoChonk-Nano-95B-A7B-Speed.strata \
+  --ctx 1m --idx bf16-offload --tmax 1024
 ```
 
-Verified plan on the RTX 4050 Laptop: `state 1.099 GiB`, `scratch 0.711 GiB`,
-`pinned 0.096 GiB`, `experts 0.294 GiB / 94 slots`, `planned_used 5.609 / 5.69 GiB`
-and about 51 GiB RSS during serving.
+`--idx q8_0` is available as an explicit opt-in speed fallback (keeps indexer
+keys in VRAM without offload), but is never the default because it degrades
+retrieval/KLD on deep context.
 
 ## Endpoints
 

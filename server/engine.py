@@ -59,6 +59,7 @@ class NcxServeEngine:
         tmax: int | None = None,
         cpu_experts: int | None = None,
         extra_args: list[str] | None = None,
+        env: dict[str, str] | None = None,
         ready_timeout: float = 1800.0,
         queue_beat_s: float | None = None,
         log: Callable[[str], None] = print,
@@ -71,6 +72,7 @@ class NcxServeEngine:
         self.tmax = tmax
         self.cpu_experts = cpu_experts
         self.extra_args = list(extra_args or [])
+        self.env = dict(env) if env is not None else None
         self.ready_timeout = float(ready_timeout)
         self.queue_beat_s = float(QUEUE_BEAT_S if queue_beat_s is None else queue_beat_s)
         if self.queue_beat_s <= 0:
@@ -188,6 +190,7 @@ class NcxServeEngine:
                     encoding="utf-8",
                     errors="replace",
                     bufsize=1,
+                    env=self.env,
                 )
             except OSError as exc:
                 self._startup_error = EngineStartupError(f"cannot start {self.ncx_path}: {exc}")
