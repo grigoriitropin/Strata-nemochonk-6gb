@@ -4,7 +4,10 @@ A fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) focused on runni
 
 ## Pre-built `.strata` Packs
 
-Download quantized packs (`Speed` 42.00 GiB, `Quality` 47.73 GiB) and `tokenizer-serve/` from Hugging Face: [`DewDgiP/NemoChonk-Nano-95B-A7B-Preview-Strata-6gb`](https://huggingface.co/DewDgiP/NemoChonk-Nano-95B-A7B-Preview-Strata-6gb).
+Download quantized packs (`Speed` 42.00 GiB, `Quality` 47.73 GiB) and `tokenizer-serve/` from Hugging Face:
+
+- **Base (`mistralai/NemoChonk-Nano-95B-A7B-Preview`):** [`DewDgiP/NemoChonk-Nano-95B-A7B-Preview-Strata-6gb`](https://huggingface.co/DewDgiP/NemoChonk-Nano-95B-A7B-Preview-Strata-6gb)
+- **Heretic / abliterated (`synthetic0x/NemoChonk-Nano-95B-A7B-Heretic`):** [`DewDgiP/NemoChonk-Nano-95B-A7B-Heretic-Strata-6gb`](https://huggingface.co/DewDgiP/NemoChonk-Nano-95B-A7B-Heretic-Strata-6gb)
 
 ```sh
 hf download DewDgiP/NemoChonk-Nano-95B-A7B-Preview-Strata-6gb \
