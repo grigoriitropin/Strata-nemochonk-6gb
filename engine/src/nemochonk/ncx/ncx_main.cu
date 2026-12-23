@@ -2829,7 +2829,8 @@ struct Engine {
     std::unique_ptr<PPReadPool> prefill_read_pool;  // readahead workers for prefill (see fetch_prefill_readahead)
     bool build_mem_estimate(bool kv_is_elastic, bool pp_supported, MemEstimate& e);
     std::string plan_detail_json(const MemEstimate& e) const;
-    Plan make_plan(uint64_t budget_total_bytes, uint64_t used_now_bytes, bool actual);
+    void effective_vram_budget(uint64_t phys_total_bytes, uint64_t& budget_total_bytes, uint64_t& reserve_bytes) const;
+    Plan make_plan(uint64_t phys_total_bytes, uint64_t used_now_bytes, bool actual);
     Plan plan_actual();
     Plan plan(double total_gib, double cap_gib);
 
@@ -3668,10 +3669,34 @@ std::string Engine::plan_detail_json(const MemEstimate& e) const {
       << ",\"pinned_base_pt\":" << e.pinned_base_pt << "}}";
     return o.str();
 }
-Engine::Plan Engine::make_plan(uint64_t budget_total_bytes, uint64_t used_now_bytes, bool actual) {
+void Engine::effective_vram_budget(uint64_t phys_total_bytes, uint64_t& budget_total_bytes, uint64_t& reserve_bytes) const {
+    const uint64_t phys_reserve = (uint64_t)(std::max(0.0, acfg.reserve_gib) * kGiB);
+    budget_total_bytes = phys_total_bytes;
+    reserve_bytes = phys_reserve;
+    if (vram_cap_gib > 0.0) {
+        const uint64_t cap_bytes = (uint64_t)(vram_cap_gib * kGiB);
+        if (g_vram_reserve_mib >= 0.0) {
+            // Explicit --vram-reserve-mib applies on top of min(phys_total, cap).
+            budget_total_bytes = std::min<uint64_t>(phys_total_bytes, cap_bytes);
+            reserve_bytes = (uint64_t)(g_vram_reserve_mib / 1024.0 * kGiB);
+        } else {
+            // User cap already excludes their reserve; keep physical reserve against card total only.
+            const uint64_t phys_limit = phys_total_bytes > phys_reserve ? phys_total_bytes - phys_reserve : 0;
+            if (cap_bytes <= phys_limit) {
+                budget_total_bytes = cap_bytes;
+                reserve_bytes = 0;
+            } else {
+                budget_total_bytes = phys_total_bytes;
+                reserve_bytes = phys_reserve;
+            }
+        }
+    }
+}
+Engine::Plan Engine::make_plan(uint64_t phys_total_bytes, uint64_t used_now_bytes, bool actual) {
     Plan p;
     p.actual = actual;
-    const uint64_t reserve = (uint64_t)(acfg.reserve_gib * kGiB);
+    uint64_t budget_total_bytes = 0, reserve = 0;
+    effective_vram_budget(phys_total_bytes, budget_total_bytes, reserve);
     const uint64_t headroom = kRuntimeLoadReserve;
     p.service = (double)used_now_bytes / kGiB;
     p.budget = (double)budget_total_bytes / kGiB;
@@ -3709,7 +3734,7 @@ Engine::Plan Engine::make_plan(uint64_t budget_total_bytes, uint64_t used_now_by
         p.total = (double)(used_now_bytes + fixed_fp + kv_init) / kGiB;
         char eb[256];
         std::snprintf(eb, sizeof(eb), "insufficient VRAM: fixed footprint %.3f GiB plus %.3f GiB reserve exceeds budget %.3f GiB",
-                      (double)(used_now_bytes + fixed_fp + kv_init) / kGiB, acfg.reserve_gib, p.budget);
+                      (double)(used_now_bytes + fixed_fp + kv_init) / kGiB, (double)reserve / kGiB, p.budget);
         p.error = eb;
         return p;
     }
@@ -3844,15 +3869,16 @@ Engine::Plan Engine::make_plan(uint64_t budget_total_bytes, uint64_t used_now_by
 Engine::Plan Engine::plan_actual() {
     size_t fb = 0, tb = 0;
     ncx_mem_info(&fb, &tb);
-    uint64_t budget_total = (uint64_t)tb;
-    if (vram_cap_gib > 0) budget_total = std::min<uint64_t>(budget_total, (uint64_t)(vram_cap_gib * kGiB));
     const uint64_t used_now = tb >= fb ? (uint64_t)(tb - fb) : 0;
-    return make_plan(budget_total, used_now, true);
+    return make_plan((uint64_t)tb, used_now, true);
 }
 
 Engine::Plan Engine::plan(double total_gib, double cap_gib) {
-    const double budget_gib = cap_gib > 0 ? std::min(total_gib, cap_gib) : total_gib;
-    return make_plan((uint64_t)(budget_gib * kGiB), 0, false);
+    const double saved_cap = vram_cap_gib;
+    if (cap_gib > 0.0) vram_cap_gib = cap_gib;
+    Plan p = make_plan((uint64_t)(total_gib * kGiB), 0, false);
+    vram_cap_gib = saved_cap;
+    return p;
 }
 
 bool Engine::init_runtime(std::string& err) {
@@ -3883,7 +3909,7 @@ bool Engine::init_runtime(std::string& err) {
         acfg = ncx::arch_table(arch.cls);
         ncx::arch_vram_rules(acfg, arch);
         ncx::arch_apply_env(acfg);
-        if (g_vram_reserve_mib >= 0 && vram_cap_gib <= 0) acfg.reserve_gib = g_vram_reserve_mib / 1024.0;  /* with --vram-gib the host has already taken the person's reserve out of the cap (card less reserve): counting it again cut the pool 61% on a 5070 (0 slots with 128K) */
+        if (g_vram_reserve_mib >= 0) acfg.reserve_gib = g_vram_reserve_mib / 1024.0;
         ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0);
         ncx::g_expert_i8 = acfg.expert_i8;
         ncx::g_trunk_dp = acfg.trunk_dp ? 1 : 0;
@@ -3920,9 +3946,9 @@ bool Engine::init_runtime(std::string& err) {
     if (const char* v = std::getenv("NCX_PF_MODE")) { pf_mode = std::atoi(v); pf_env_mode = true; }
     CK(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
     if (cublasCreate(&cb) != CUBLAS_STATUS_SUCCESS) { err = "cublasCreate failed"; return false; }
-    cublasSetStream(cb, st);
+    if (cublasSetStream(cb, st) != CUBLAS_STATUS_SUCCESS) { err = "cublasSetStream failed"; return false; }
     CK(cudaMalloc(&d_cublas_ws, 32u << 20));
-    cublasSetWorkspace(cb, d_cublas_ws, 32u << 20);
+    if (cublasSetWorkspace(cb, d_cublas_ws, 32u << 20) != CUBLAS_STATUS_SUCCESS) { err = "cublasSetWorkspace failed"; return false; }
     CK(cudaStreamCreateWithFlags(&stc, cudaStreamNonBlocking));
     CK(cudaEventCreateWithFlags(&ev_copy, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&ev_ids, cudaEventDisableTiming));
@@ -4525,9 +4551,10 @@ void Engine::setup_experts() {
     size_t fb = 0, tb = 0;
     ncx_mem_info(&fb, &tb);
     const size_t used_now = tb - fb;
-    size_t budget_total = tb;
-    if (vram_cap_gib > 0) budget_total = std::min<size_t>(tb, (size_t)(vram_cap_gib * 1073741824.0));
-    const size_t reserve = (size_t)(acfg.reserve_gib * 1073741824.0);
+    uint64_t budget_total_u64 = 0, reserve_u64 = 0;
+    effective_vram_budget((uint64_t)tb, budget_total_u64, reserve_u64);
+    const size_t budget_total = (size_t)budget_total_u64;
+    const size_t reserve = (size_t)reserve_u64;
     const size_t avail = budget_total > used_now + reserve + kRuntimeLoadReserve + kv_init
         ? budget_total - used_now - reserve - kRuntimeLoadReserve - kv_init : 0;
     uint32_t max_slab = 0;
@@ -8625,7 +8652,7 @@ int main(int argc, char** argv) {
             p = pe.plan_actual();
         } else {
             ncx::arch_apply_env(pe.acfg);
-            if (g_vram_reserve_mib >= 0 && vram_cap <= 0) pe.acfg.reserve_gib = g_vram_reserve_mib / 1024.0;
+            if (g_vram_reserve_mib >= 0) pe.acfg.reserve_gib = g_vram_reserve_mib / 1024.0;
             const double total_gib = plan_total > 0 ? plan_total : 94.97;
             p = pe.plan(total_gib, vram_cap);
         }

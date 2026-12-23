@@ -25,6 +25,9 @@ for flag in ("--vram-gib", "--ram-gib", "--gpu-total-gib"):
     for value in ("abc", "inf", "nan", "0", "-1"):
         reject(["plan", flag, value], 2, f"{flag} must be a positive finite number")
 
+for value in ("abc", "inf", "nan", ""):
+    reject(["plan", "--vram-reserve-mib", value], 2, "--vram-reserve-mib must be a finite number")
+
 for value in ("0", "1", "2", "nan"):
     reject(["plan", "--peer-share0", value], 2, "--peer-share0 must be strictly between 0 and 1")
 
