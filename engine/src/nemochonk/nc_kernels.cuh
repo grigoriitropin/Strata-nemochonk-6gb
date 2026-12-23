@@ -245,6 +245,14 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          bool use_tc = false, bool scores_only = false,  // scores_only leaves the selection to the caller
                          NcKvType kv_type = NcKvType::BF16);
 
+// Deterministic exact top-k selection over precomputed indexer score rows.
+// Row t covers causal positions [0..pos_start+t]; keys tie-break to the lower index and output is ascending.
+// topk_out rows have stride topk; with kv_len <= topk the remaining entries are -1. Optional topk_scratch
+// (>= kNcDsaTopkScratchWords uint32 words) enables the multi-block long single-row path.
+constexpr int kNcDsaTopkScratchWords = 2320;
+void nc_dsa_topk_select(const float* scores, int score_stride, int32_t* topk_out, int pos_start, int T, int topk,
+                        cudaStream_t stream, uint32_t* topk_scratch = nullptr);
+
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
                       const int32_t* sparse_idx, int topk,

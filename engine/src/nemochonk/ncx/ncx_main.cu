@@ -326,7 +326,6 @@ enum ProfTag : int {
     PT_DSA_PREP,
     PT_IDX_SCORE,
     PT_TOPK_SELECT,
-    PT_TOPK_SORT,
     PT_IDX_D2H,
     PT_WAIT_KV_GATHER,
     PT_MQA_ATTENTION,
@@ -352,7 +351,7 @@ enum ProfTag : int {
 static const char* const kProfTagNames[PT_COUNT] = {
     "embed", "trunk_io", "dense_ffn", "shared_ffn",
     "gdp_proj", "gdp_conv", "gdp_rec", "gdp_onorm",
-    "dsa_proj", "dsa_prep", "idx_score", "topk_select", "topk_sort", "idx_d2h",
+    "dsa_proj", "dsa_prep", "idx_score", "topk_select", "idx_d2h",
     "wait_kv_gather", "mqa_attention", "kv_gather", "kv_meta_h2d",
     "wait_kv_slot", "wait_kv_ready", "kv_tail", "wait_kv_tail",
     "moe_router", "moe_down", "moe_xfer", "moe_compute", "moe_tail",
@@ -361,7 +360,7 @@ static const char* const kProfTagNames[PT_COUNT] = {
 static const bool kProfWaitTag[PT_COUNT] = {
     false, false, false, false,
     false, false, false, false,
-    false, false, false, false, false, false,
+    false, false, false, false, false,
     true, false, false, false,
     true, true, false, true,
     false, false, false, false, false,
@@ -1004,7 +1003,9 @@ static SharedScratchLayout shared_scratch_layout(int tmax, int max_ctx, int wy_s
     l.xs_a = T * (uint64_t)TOPK * (uint64_t)IDIM * 4ull;
     l.gdp_wy = (uint64_t)nc_gdp_wy_workspace_bytes(wy_sub_tokens, GDP_HEADS);
     l.idx_scores = (uint64_t)shared_idx_score_rows(tmax, pp_max) * C * 4ull;
-    l.idx_topk = (2052ull + C) * 4ull;
+    // Deterministic DSA top-k scratch: fixed kNcDsaTopkScratchWords uint32 words (9280 B) for the
+    // multi-block long single-row path (2048-bin histogram + state + 2 x 128 per-block counters).
+    l.idx_topk = (uint64_t)kNcDsaTopkScratchWords * 4ull;
     l.wscratch = wscratch_on ? wscratch_elems * 2ull : 0ull;
     l.idx_topk_off = align_up_256(l.idx_scores);
     const uint64_t main_bytes = std::max(std::max(l.xs_a, l.gdp_wy),
@@ -1431,6 +1432,10 @@ struct Engine {
     double plan_total_gib = 0;
     bool want_golden = false;
     bool want_tkbench = false;
+    // Opt-in Stage 6.2 diagnostics (inactive unless the env vars are set): dump the selected top-k rows
+    // of the last NCX_DUMP_TOPK_TAIL positions per golden prompt/layer, and limit golden full-logits output.
+    std::string dump_topk_path;
+    int dump_topk_tail = 0, dump_topk_prompt = 0, dump_topk_from = 0, dump_topk_to = 0;
     std::vector<ncx::ExpDesc> h_tab_meta;  // per global expert: codecs, flags, w2 offset (base filled per use)
     size_t bytes_trunk = 0, bytes_experts = 0, bytes_state = 0;
     int pos = 0;
@@ -2587,6 +2592,7 @@ struct Engine {
     void qcheck_gather_attention(int p0, int T, const int32_t* d_mask, const int32_t* h_mask, const uint8_t* qk, const uint8_t* qv,
                                  bool use_tc, double* acc);
     void run_dsa(Dsa& d, int p0, int T, bool skip_wo = false);
+    void dump_topk_rows(int layer, int p0, int T);
     void logits(int row0, int n);
     void reset();
 };
@@ -2770,6 +2776,19 @@ bool Engine::resolve_kv_offload(std::string& err) {
     kv_verify = false;
     idx_type = NcKvType::BF16;
     kv_type = NcKvType::BF16;
+    dump_topk_path.clear();
+    dump_topk_tail = dump_topk_prompt = dump_topk_from = dump_topk_to = 0;
+    if (const char* v = std::getenv("NCX_DUMP_TOPK")) dump_topk_path = v;
+    if (const char* v = std::getenv("NCX_DUMP_TOPK_TAIL")) {
+        if (!ncx_parse_nonnegative_int(std::string(v), dump_topk_tail)) {
+            err = "NCX_DUMP_TOPK_TAIL must be a non-negative integer";
+            return false;
+        }
+    }
+    if (!dump_topk_path.empty() && dump_topk_tail == 0) {
+        err = "NCX_DUMP_TOPK requires NCX_DUMP_TOPK_TAIL > 0";
+        return false;
+    }
     auto parse_type = [&](const char* env, NcKvType& out) -> bool {
         const char* v = std::getenv(env);
         if (!v) return true;
@@ -6403,6 +6422,24 @@ void Engine::qcheck_gather_attention(int p0, int T, const int32_t* d_mask, const
     k_qc_compare<<<blocks, 256, 0, st>>>(d_dsa_o, d_qc_o_var, n_elem, acc);
 }
 
+void Engine::dump_topk_rows(int layer, int p0, int T) {
+    if (dump_topk_path.empty() || dump_topk_to <= dump_topk_from) return;
+    const int lo = std::max(p0, dump_topk_from);
+    const int hi = std::min(p0 + T, dump_topk_to);
+    if (lo >= hi) return;
+    const int nrows = hi - lo;
+    std::vector<int32_t> h((size_t)nrows * DSA_TOPK);
+    CK(cudaStreamSynchronize(st));
+    CK(cudaMemcpy(h.data(), d_idx_topk + (size_t)(lo - p0) * DSA_TOPK, h.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    struct DumpRec { int32_t magic, prompt, layer, pos, nrows, topk; };
+    static_assert(sizeof(DumpRec) == 24, "DSA top-k dump record layout");
+    const DumpRec rec{0x4b504f54, dump_topk_prompt, layer, lo, nrows, DSA_TOPK};
+    FILE* fp = std::fopen(dump_topk_path.c_str(), "ab");
+    if (!fp) { std::fprintf(stderr, "[topk-dump] cannot open %s\n", dump_topk_path.c_str()); std::exit(8); }
+    const bool ok = std::fwrite(&rec, sizeof rec, 1, fp) == 1 && std::fwrite(h.data(), sizeof(int32_t), h.size(), fp) == h.size();
+    if (std::fclose(fp) != 0 || !ok) { std::fprintf(stderr, "[topk-dump] write failed: %s\n", dump_topk_path.c_str()); std::exit(8); }
+}
+
 void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     prof_begin_span(PT_DSA_PROJ, 0);
     if (!calib_out.empty() && calib_trunk) {
@@ -6432,35 +6469,22 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             nc_layernorm_bf16(d_normed, d.qn_w, d.qn_b, d_idx_qin, T, H, DSA_EPS, st);
             nc_bf16_linear(cb, d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H, st);
             prof_end_span(PT_DSA_PROJ, 0);
-            const bool det_topk = (p0 + T <= 8192);  // tie-stable ordered selection (see k_topk_det); longer contexts keep the library selection + a sort
             for (int t0 = 0; t0 < T; t0 += IDX_TILE) {
                 const int tc = std::min(IDX_TILE, T - t0);
                 nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
                                     d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
-                                    nc_device_sm_version(0) >= 80, det_topk, idx_type);  // sm_80+ tensor-core indexer (the PR engine passes sm_version >= 80)
-                if (det_topk) {
-                    prof_begin_span(PT_TOPK_SELECT, 0);
-                    ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
-                    prof_end_span(PT_TOPK_SELECT, 0);
-                }
+                                    nc_device_sm_version(0) >= 80, false, idx_type);  // sm_80+ tensor-core scoring + deterministic ordered top-k
             }
-            if (!det_topk) {
-                prof_begin_span(PT_TOPK_SORT, 0);
-                ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);  // a fixed key order, so the bits do not depend on thread timing
-                prof_end_span(PT_TOPK_SORT, 0);
-            }
+            dump_topk_rows(d.dsa_idx, p0, T);
             sparse = d_idx_topk;
             if (qcheck) {
                 const int qc_id = d.dsa_idx;
-                const bool det_topk_q = (p0 + T <= 8192);
                 for (int t0 = 0; t0 < T; t0 += IDX_TILE) {
                     const int tc = std::min(IDX_TILE, T - t0);
                     nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, qc_ikc[(size_t)qc_id], d_idx_scores,
                                         d_qc_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
-                                        nc_device_sm_version(0) >= 80, det_topk_q, NcKvType::Q8_0);
-                    if (det_topk_q) ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_qc_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                                        nc_device_sm_version(0) >= 80, false, NcKvType::Q8_0);
                 }
-                if (!det_topk_q) ncx::launch_sort_topk_rows(d_qc_topk, T, DSA_TOPK, st);
                 sparse_q8 = d_qc_topk;
                 k_qc_topk_overlap<<<T, 256, 0, st>>>(d_idx_topk, d_qc_topk, T, DSA_TOPK, d_qc_topk_stats + (size_t)qc_id * 2);
             }
@@ -6511,23 +6535,13 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             nc_layernorm_bf16(d_normed, d.qn_w, d.qn_b, d_idx_qin, T, H, DSA_EPS, st);
             nc_bf16_linear(cb, d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H, st);
             prof_end_span(PT_DSA_PROJ, 0);
-            const bool det_topk = (p0 + T <= 8192);
             for (int t0 = 0; t0 < T; t0 += IDX_TILE) {
                 const int tc = std::min(IDX_TILE, T - t0);
                 nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
                                     d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
-                                    nc_device_sm_version(0) >= 80, det_topk, idx_type);
-                if (det_topk) {
-                    prof_begin_span(PT_TOPK_SELECT, 0);
-                    ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
-                    prof_end_span(PT_TOPK_SELECT, 0);
-                }
+                                    nc_device_sm_version(0) >= 80, false, idx_type);
             }
-            if (!det_topk) {
-                prof_begin_span(PT_TOPK_SORT, 0);
-                ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);
-                prof_end_span(PT_TOPK_SORT, 0);
-            }
+            dump_topk_rows(d.dsa_idx, p0, T);
             sparse = d_idx_topk;
         }
         const bool kv_q8 = (kv_type == NcKvType::Q8_0);
@@ -8088,20 +8102,28 @@ int main(int argc, char** argv) {
             return 1;
         }
         const double ram_committed = ((double)p.host.mandatory + (double)p.ram_pinned_bytes + (double)p.ram_pageable_bytes) / kGiB;
+        std::string plan_extra;
+        if (std::getenv("NCX_PLAN_DETAIL")) {
+            char eb[256];
+            const uint64_t idx_cache = (uint64_t)pe.count_dsa_layers() * (uint64_t)pe.max_ctx * idx_key_row_bytes(pe.idx_type);
+            std::snprintf(eb, sizeof eb, ",\"pool_hot_slots\":%d,\"pool_scratch_slots\":%d,\"idx_cache_bytes\":%llu,\"idx_cache_mib\":%.3f",
+                          p.nhot, p.nslots - p.nhot, (unsigned long long)idx_cache, (double)idx_cache / 1048576.0);
+            plan_extra = eb;
+        }
         std::printf("{\"mode\":\"%s\",\"service_gib\":%.3f,\"trunk_gib\":%.3f,\"state_gib\":%.3f,\"scratch_gib\":%.3f,\"allocator_gib\":%.3f,\"pinned_gib\":%.3f,"
                     "\"experts_gib\":%.3f,\"experts_bytes\":%llu,\"expert_mode\":\"%s\",\"pool_slots\":%d,\"planned_used_gib\":%.3f,\"planned_start_vram_gib\":%.3f,"
                     "\"free_after_gib\":%.3f,\"reserve_gib\":%.3f,\"headroom_gib\":%.3f,\"runtime_headroom_gib\":%.3f,\"budget_gib\":%.2f,"
                     "\"ram_available_gib\":%.3f,\"ram_reserve_gib\":%.3f,\"ram_budget_gib\":%.3f,\"ram_mandatory_gib\":%.3f,"
                     "\"ram_expert_budget_gib\":%.3f,\"ram_committed_gib\":%.3f,\"ram_load_peak_gib\":%.3f,"
                     "\"ram_pinned_gib\":%.3f,\"ram_pageable_gib\":%.3f,\"ram_stage_gib\":%.3f,\"ram_pack_gib\":%.3f,"
-                    "\"ram_pinned_experts\":%d,\"ram_pageable_experts\":%d,\"ram_pack_experts\":%d}\n",
+                    "\"ram_pinned_experts\":%d,\"ram_pageable_experts\":%d,\"ram_pack_experts\":%d%s}\n",
                     p.actual ? "actual" : "offline", p.service, p.trunk, p.state, p.scratch, p.allocator, p.pinned, p.experts,
                     (unsigned long long)p.experts_bytes, p.full ? "full" : "pool", p.nslots, p.total, p.total, p.free_after,
                     p.reserve, p.headroom, p.headroom, p.budget,
                     p.ram_available, p.ram_reserve, p.ram_budget, p.ram_mandatory, p.ram_expert_budget, ram_committed,
                     (double)p.host.load_peak_bytes / kGiB, (double)p.ram_pinned_bytes / kGiB, (double)p.ram_pageable_bytes / kGiB,
                     (double)p.ram_stage_bytes / kGiB, (double)p.ram_pack_bytes / kGiB,
-                    p.ram_pinned_experts, p.ram_pageable_experts, p.ram_pack_experts);
+                    p.ram_pinned_experts, p.ram_pageable_experts, p.ram_pack_experts, plan_extra.c_str());
         return 0;
     }
     if (cmd == "kbench" && peer_dev_arg >= 0) {
@@ -8864,6 +8886,13 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (cmd == "golden") {
+        int full_tail = 0;
+        if (const char* v = std::getenv("NCX_FULL_LOGITS_TAIL")) {
+            if (!ncx_parse_nonnegative_int(std::string(v), full_tail)) {
+                std::fprintf(stderr, "NCX_FULL_LOGITS_TAIL must be a non-negative integer\n");
+                return 2;
+            }
+        }
         std::ifstream f(prompts, std::ios::binary);
         std::stringstream ss;
         ss << f.rdbuf();
@@ -8897,16 +8926,24 @@ int main(int argc, char** argv) {
                 std::fclose(ft);
             }
             double t0 = now_s();
-            e.reset();
             const int n = (int)ids.size();
+            e.dump_topk_prompt = (int)pi;
+            const bool dump_tail = !e.dump_topk_path.empty() && e.dump_topk_tail > 0;
+            e.dump_topk_from = dump_tail ? std::max(0, n - 1 - e.dump_topk_tail) : 0;
+            e.dump_topk_to = dump_tail ? n - 1 : 0;
+            const int tail_lo = full_tail > 0 ? std::max(0, n - 1 - full_tail) : 0;
+            const int tail_hi = n - 1;
+            e.reset();
             std::vector<int> tids((size_t)n * 64);
             std::vector<float> tvals((size_t)n * 64), tlse((size_t)n), tat((size_t)n * 64, 0.f);
             const int ppc = e.pp_begin(n, tmax);
+            const bool diag_sync = full_tail > 0 || !e.dump_topk_path.empty();
             for (int o = 0; o < n; o += ppc) {
                 const int T = std::min(ppc, n - o);
                 e.forward(ids.data() + o, T);
                 for (int r0 = 0; r0 < T; r0 += e.logit_rows) {
                     const int m = std::min(e.logit_rows, T - r0);
+                    if (o + r0 >= tail_hi || o + r0 + m <= tail_lo) continue;
                     e.logits(r0, m);
                     CK(cudaMemcpy(host.data(), e.d_logits, (size_t)m * VOCAB * 4, cudaMemcpyDeviceToHost));
                     std::vector<std::thread> th;
@@ -8924,7 +8961,7 @@ int main(int argc, char** argv) {
                     if (ffull) {
                         for (int r = 0; r < m; ++r) {
                             const int gi = o + r0 + r;
-                            if (gi >= n - 1) continue;  // next-token positions 0..n-2 in corpus row order
+                            if (gi < tail_lo || gi >= tail_hi) continue;  // full corpus (0..n-2) or the configured tail window
                             if (std::fwrite(host.data() + (size_t)r * VOCAB, 4, VOCAB, ffull) != (size_t)VOCAB) {
                                 std::fprintf(stderr, "write failed: %s\n", full_logits_out.c_str());
                                 std::fclose(ffull);
@@ -8934,6 +8971,9 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+                // Long diagnostic golden prompts exceed one super batch: drain the stream before the
+                // next forward rewrites the pinned host embedding staging (does not affect normal runs).
+                if (diag_sync) CK(cudaDeviceSynchronize());
             }
             std::string fn = out + "/" + id + ".bin";
             FILE* fo = std::fopen(fn.c_str(), "wb");

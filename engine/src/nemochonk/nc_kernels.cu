@@ -2801,125 +2801,49 @@ k_dsa_indexer_scores_tc(const __nv_bfloat16* __restrict__ q_idx,
 #endif
 }
 
-__device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
+// Deterministic DSA indexer top-k selection over precomputed score rows.
+// Canonical score key: normalize -0 to +0 and all NaNs to one quiet NaN, then map IEEE floats to unsigned
+// order-preserving keys (higher key = better score, equal keys tie). Ties always prefer the lower position index.
+__device__ __forceinline__ uint32_t nc_dsa_score_key(float f) {
     uint32_t u = __float_as_uint(f);
+    if (u == 0x80000000u) u = 0u;                                                    // -0.0 -> +0.0
+    else if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu)) u = 0x7fc00000u;  // any NaN -> +qNaN
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
-__global__ void k_dsa_radix_topk(const float* __restrict__ scores, int score_stride,
-                                 int32_t* __restrict__ topk_out,
-                                 int pos_start, int topk) {
-    const int t = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int kv_len = pos_start + t + 1;
-    int32_t* dst = topk_out + (int64_t)t * topk;
-
-    if (kv_len <= topk) {
-        for (int i = tid; i < topk; i += blockDim.x) dst[i] = (i < kv_len) ? i : -1;
-        return;
+__device__ __forceinline__ uint32_t nc_dsa_warp_inc_scan(uint32_t v, int lane) {
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+#if defined(STRATA_USE_HIP)
+        const uint32_t n = __shfl_up(v, off, 32);
+#else
+        const uint32_t n = __shfl_up_sync(0xffffffffu, v, off);
+#endif
+        if (lane >= off) v += n;
     }
-
-    const float* s_row = scores + (int64_t)t * score_stride;
-    __shared__ uint32_t hist[256];
-    __shared__ uint32_t s_prefix;
-    __shared__ uint32_t s_rem;
-    __shared__ uint32_t s_write_cnt;
-
-    if (tid == 0) { s_prefix = 0; s_rem = (uint32_t)topk; s_write_cnt = 0; }
-    __syncthreads();
-
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        hist[tid] = 0;
-        __syncthreads();
-        uint32_t pref = s_prefix;
-        uint32_t mask = (shift == 24) ? 0u : (~0u << (shift + 8));
-        for (int j = tid; j < kv_len; j += blockDim.x) {
-            uint32_t key = float_to_ordered_u32(s_row[j]);
-            if ((key & mask) == pref) {
-                atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
-            }
-        }
-        __syncthreads();
-        if (tid == 0) {
-            uint32_t rem = s_rem;
-            uint32_t chosen = 0;
-            for (int b = 255; b >= 0; --b) {
-                uint32_t c = hist[b];
-                if (c >= rem) { chosen = (uint32_t)b; break; }
-                rem -= c;
-            }
-            s_prefix = pref | (chosen << shift);
-            s_rem = rem;
-        }
-        __syncthreads();
-    }
-
-    const uint32_t thresh = s_prefix;
-    for (int j = tid; j < kv_len; j += blockDim.x) {
-        if (float_to_ordered_u32(s_row[j]) > thresh) {
-            uint32_t pos = atomicAdd(&s_write_cnt, 1u);
-            if ((int)pos < topk) dst[pos] = j;
-        }
-    }
-    __syncthreads();
-    for (int j = tid; j < kv_len; j += blockDim.x) {
-        if (float_to_ordered_u32(s_row[j]) == thresh) {
-            uint32_t pos = atomicAdd(&s_write_cnt, 1u);
-            if ((int)pos < topk) dst[pos] = j;
-        }
-    }
+    return v;
 }
 
-// Multi-block 11-bit parallel radix Top-K for long-context decode (kv_len up to 262,144+ in ~20 us!)
-// topk_scratch layout: [0..2047] g_hist, [2048..2051] g_meta {bound_bin, rem, out_cnt, cand_cnt}, [2052..] g_cand_idx
-__global__ void __launch_bounds__(256, 2)
-k_dsa_hist11(const float* __restrict__ scores, int kv_len, uint32_t* __restrict__ g_hist) {
-    __shared__ uint32_t s_hist[2048];
-    for (int b = threadIdx.x; b < 2048; b += blockDim.x) s_hist[b] = 0;
-    __syncthreads();
-
-    const int stride = gridDim.x * blockDim.x;
-    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < kv_len; j += stride) {
-        uint32_t bin = float_to_ordered_u32(__ldg(scores + j)) >> 21;
-        atomicAdd(&s_hist[bin], 1u);
-    }
-    __syncthreads();
-
-    for (int b = threadIdx.x; b < 2048; b += blockDim.x) {
-        uint32_t c = s_hist[b];
-        if (c) atomicAdd(&g_hist[b], c);
-    }
-}
-
-__global__ void __launch_bounds__(256, 2)
-k_dsa_find_bin11(const uint32_t* __restrict__ g_hist, uint32_t* __restrict__ g_meta, int topk) {
-    // 256-thread parallel coalesced load of 2048 bins (8 bins/thread, descending) -> ~2.5 us vs 62.5 us serial!
-    __shared__ uint32_t s_h[2048];
-    __shared__ uint32_t s_grp[256];
-    const int tid = threadIdx.x;
-    const uint4* g4 = reinterpret_cast<const uint4*>(g_hist);
-    uint4* s4 = reinterpret_cast<uint4*>(s_h);
-    s4[tid]       = __ldg(g4 + tid);
-    s4[tid + 256] = __ldg(g4 + tid + 256);
-    __syncthreads();
-
-    // Group tid covers bins [2047 - tid*8 .. 2040 - tid*8] in descending order
-    const int b_hi = 2047 - tid * 8;
+// Parallel 256-thread descending scan over N_BINS histogram bins in shared memory.
+template <int N_BINS>
+__device__ __forceinline__ void nc_dsa_find_bin_desc(const uint32_t* s_hist, uint32_t* s_grp, int tid, uint32_t rem_in,
+                                                    uint32_t& bin_out, uint32_t& rem_out) {
+    constexpr int BPT = N_BINS / 256;
+    const int b_hi = (N_BINS - 1) - tid * BPT;
     uint32_t gsum = 0;
     #pragma unroll
-    for (int k = 0; k < 8; ++k) gsum += s_h[b_hi - k];
+    for (int k = 0; k < BPT; ++k) gsum += s_hist[b_hi - k];
     s_grp[tid] = gsum;
     __syncthreads();
-
     if (tid == 0) {
-        uint32_t rem = (uint32_t)topk;
+        uint32_t rem = rem_in;
         uint32_t chosen = 0;
         for (int g = 0; g < 256; ++g) {
-            uint32_t gs = s_grp[g];
+            const uint32_t gs = s_grp[g];
             if (gs >= rem) {
-                int bh = 2047 - g * 8;
-                for (int k = 0; k < 8; ++k) {
-                    uint32_t c = s_h[bh - k];
+                const int bh = (N_BINS - 1) - g * BPT;
+                for (int k = 0; k < BPT; ++k) {
+                    const uint32_t c = s_hist[bh - k];
                     if (c >= rem) { chosen = (uint32_t)(bh - k); break; }
                     rem -= c;
                 }
@@ -2927,97 +2851,617 @@ k_dsa_find_bin11(const uint32_t* __restrict__ g_hist, uint32_t* __restrict__ g_m
             }
             rem -= gs;
         }
-        g_meta[0] = chosen;
-        g_meta[1] = rem;
-        g_meta[2] = 0; // out_cnt
-        g_meta[3] = 0; // cand_cnt
+        bin_out = chosen;
+        rem_out = rem;
     }
+    __syncthreads();
 }
 
-__global__ void __launch_bounds__(256, 4)
-k_dsa_emit11(const float* __restrict__ scores, int kv_len, int topk,
-             uint32_t* __restrict__ g_meta, int32_t* __restrict__ topk_out, uint32_t* __restrict__ g_cand) {
-    const uint32_t bound_bin = g_meta[0];
-    const int stride = gridDim.x * blockDim.x;
-    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < kv_len; j += stride) {
-        uint32_t bin = float_to_ordered_u32(__ldg(scores + j)) >> 21;
-        if (bin > bound_bin) {
-            uint32_t pos = atomicAdd(&g_meta[2], 1u);
-            if ((int)pos < topk) topk_out[pos] = j;
-        } else if (bin == bound_bin) {
-            uint32_t cpos = atomicAdd(&g_meta[3], 1u);
-            g_cand[cpos] = (uint32_t)j;
-        }
-    }
-}
-
-__global__ void k_dsa_finish11(const float* __restrict__ scores, int topk,
-                               uint32_t* __restrict__ g_meta, int32_t* __restrict__ topk_out,
-                               const uint32_t* __restrict__ g_cand) {
+// Single-block exact deterministic 11+11+10-bit radix top-k, one block of 256 threads per query row.
+// 4-element-per-thread ordered emit gives ascending output and lowest-index tie-breaking; 13.4 KiB SMEM, no scratch.
+__global__ void __launch_bounds__(256, 4) k_dsa_topk_single(
+    const float* __restrict__ scores, int stride, int32_t* __restrict__ topk_out, int pos_start, int topk) {
+    const int t = blockIdx.x;
     const int tid = threadIdx.x;
-    const uint32_t bound_bin = g_meta[0];
-    const uint32_t rem0      = g_meta[1];
-    const uint32_t out_base  = g_meta[2];
-    const uint32_t n_cand    = g_meta[3];
-    if (rem0 == 0 || n_cand == 0 || (int)out_base >= topk) return;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int kv_len = pos_start + t + 1;
+    int32_t* dst = topk_out + (size_t)t * topk;
 
-    __shared__ uint32_t hist[256];
-    __shared__ uint32_t s_prefix;
-    __shared__ uint32_t s_rem;
-    __shared__ uint32_t s_wcnt;
+    if (kv_len <= topk) {
+        for (int i = tid; i < topk; i += 256) dst[i] = (i < kv_len) ? i : -1;
+        return;
+    }
 
-    if (tid == 0) {
-        s_prefix = bound_bin << 21;
-        s_rem    = rem0;
-        s_wcnt   = out_base;
+    const float* s_row = scores + (size_t)t * stride;
+    __shared__ uint32_t s_hist[2048];
+    __shared__ uint32_t s_grp[256];
+    __shared__ uint32_t s_cand[1024];  // cached ordered keys of the boundary bin when its count <= 1024
+    __shared__ uint32_t s_wgt[8], s_weq[8];
+    __shared__ uint32_t s_bin, s_rem, s_pref, s_ccnt, s_bmin, s_bmax, s_out, s_ties;
+
+    // ---- Pass 1: 11 bits [31:21] (2048 bins), vectorized float4 loads when the row is 16-byte aligned ----
+    for (int b = tid; b < 2048; b += 256) s_hist[b] = 0;
+    __syncthreads();
+
+    const int n4 = kv_len >> 2;
+    const bool aligned4 = (((uintptr_t)s_row & 15u) == 0u);
+    if (aligned4) {
+        const float4* r4 = reinterpret_cast<const float4*>(s_row);
+        for (int j4 = tid; j4 < n4; j4 += 256) {
+            const float4 v = __ldg(r4 + j4);
+            atomicAdd(&s_hist[nc_dsa_score_key(v.x) >> 21], 1u);
+            atomicAdd(&s_hist[nc_dsa_score_key(v.y) >> 21], 1u);
+            atomicAdd(&s_hist[nc_dsa_score_key(v.z) >> 21], 1u);
+            atomicAdd(&s_hist[nc_dsa_score_key(v.w) >> 21], 1u);
+        }
+        for (int j = (n4 << 2) + tid; j < kv_len; j += 256) {
+            atomicAdd(&s_hist[nc_dsa_score_key(__ldg(s_row + j)) >> 21], 1u);
+        }
+    } else {
+        for (int j = tid; j < kv_len; j += 256) {
+            atomicAdd(&s_hist[nc_dsa_score_key(__ldg(s_row + j)) >> 21], 1u);
+        }
     }
     __syncthreads();
 
-    // 3 radix passes covering remaining 21 bits: [20..14] (7b), [13..7] (7b), [6..0] (7b)
-    const int shifts[3] = {14, 7, 0};
-    #pragma unroll
-    for (int p = 0; p < 3; ++p) {
-        const int shift = shifts[p];
-        const uint32_t mask = ~0u << (shift + 7);
-        if (tid < 128) hist[tid] = 0;
+    nc_dsa_find_bin_desc<2048>(s_hist, s_grp, tid, (uint32_t)topk, s_bin, s_rem);
+    const uint32_t b1 = s_bin;
+    const uint32_t b1_cnt = s_hist[b1];
+    const uint32_t rem1 = s_rem;
+    uint32_t thresh = b1 << 21;
+    uint32_t need_ties = rem1;
+    __syncthreads();  // ensure all warps read s_hist[b1] before pass 2 zeroes s_hist
+
+    if (b1_cnt > 1u) {
+        // ---- Pass 2: 11 bits [20:10] among keys matching b1; cache <= 1024 candidates, short-circuit all-equal ----
+        for (int b = tid; b < 2048; b += 256) s_hist[b] = 0;
+        if (tid == 0) { s_ccnt = 0; s_bmin = 0xFFFFFFFFu; s_bmax = 0u; }
         __syncthreads();
-        const uint32_t pref = s_prefix;
-        for (uint32_t i = (uint32_t)tid; i < n_cand; i += blockDim.x) {
-            uint32_t key = float_to_ordered_u32(__ldg(scores + g_cand[i]));
-            if ((key & mask) == pref) {
-                atomicAdd(&hist[(key >> shift) & 0x7Fu], 1u);
+
+        const bool cache_cand = (b1_cnt <= 1024u);
+        uint32_t lmin = 0xFFFFFFFFu, lmax = 0u;
+        auto proc_p2 = [&](float fv) {
+            const uint32_t k = nc_dsa_score_key(fv);
+            if ((k >> 21) == b1) {
+                atomicAdd(&s_hist[(k >> 10) & 0x7FFu], 1u);
+                if (k < lmin) lmin = k;
+                if (k > lmax) lmax = k;
+                if (cache_cand) {
+                    const uint32_t ci = atomicAdd(&s_ccnt, 1u);
+                    if (ci < 1024u) s_cand[ci] = k;
+                }
+            }
+        };
+        if (aligned4) {
+            const float4* r4 = reinterpret_cast<const float4*>(s_row);
+            for (int j4 = tid; j4 < n4; j4 += 256) {
+                const float4 v = __ldg(r4 + j4);
+                proc_p2(v.x); proc_p2(v.y); proc_p2(v.z); proc_p2(v.w);
+            }
+            for (int j = (n4 << 2) + tid; j < kv_len; j += 256) proc_p2(__ldg(s_row + j));
+        } else {
+            for (int j = tid; j < kv_len; j += 256) proc_p2(__ldg(s_row + j));
+        }
+        if (lmin != 0xFFFFFFFFu) atomicMin(&s_bmin, lmin);
+        if (lmax != 0u) atomicMax(&s_bmax, lmax);
+        __syncthreads();
+
+        if (s_bmin == s_bmax) {
+            thresh = s_bmin;
+            need_ties = rem1;
+        } else {
+            nc_dsa_find_bin_desc<2048>(s_hist, s_grp, tid, rem1, s_bin, s_rem);
+            const uint32_t b2 = s_bin;
+            const uint32_t b2_cnt = s_hist[b2];
+            const uint32_t rem2 = s_rem;
+            const uint32_t pref2 = (b1 << 21) | (b2 << 10);
+            thresh = pref2;
+            need_ties = rem2;
+            __syncthreads();  // ensure all warps read s_hist[b2] before pass 3 zeroes s_hist
+
+            if (b2_cnt > 1u) {
+                for (int b = tid; b < 1024; b += 256) s_hist[b] = 0;
+                __syncthreads();
+
+                if (cache_cand) {
+                    const uint32_t nc = min(s_ccnt, 1024u);
+                    for (uint32_t ci = (uint32_t)tid; ci < nc; ci += 256u) {
+                        const uint32_t k = s_cand[ci];
+                        if ((k & 0xFFFFFC00u) == pref2) atomicAdd(&s_hist[k & 0x3FFu], 1u);
+                    }
+                } else {
+                    auto proc_p3 = [&](float fv) {
+                        const uint32_t k = nc_dsa_score_key(fv);
+                        if ((k & 0xFFFFFC00u) == pref2) atomicAdd(&s_hist[k & 0x3FFu], 1u);
+                    };
+                    if (aligned4) {
+                        const float4* r4 = reinterpret_cast<const float4*>(s_row);
+                        for (int j4 = tid; j4 < n4; j4 += 256) {
+                            const float4 v = __ldg(r4 + j4);
+                            proc_p3(v.x); proc_p3(v.y); proc_p3(v.z); proc_p3(v.w);
+                        }
+                        for (int j = (n4 << 2) + tid; j < kv_len; j += 256) proc_p3(__ldg(s_row + j));
+                    } else {
+                        for (int j = tid; j < kv_len; j += 256) proc_p3(__ldg(s_row + j));
+                    }
+                }
+                __syncthreads();
+
+                nc_dsa_find_bin_desc<1024>(s_hist, s_grp, tid, rem2, s_bin, s_rem);
+                thresh = pref2 | s_bin;
+                need_ties = s_rem;
+            } else {
+                if (tid == 0) s_pref = pref2;
+                __syncthreads();
+                if (cache_cand) {
+                    const uint32_t nc = min(s_ccnt, 1024u);
+                    for (uint32_t ci = (uint32_t)tid; ci < nc; ci += 256u) {
+                        const uint32_t k = s_cand[ci];
+                        if ((k & 0xFFFFFC00u) == pref2) s_pref = k;
+                    }
+                } else {
+                    for (int j = tid; j < kv_len; j += 256) {
+                        const uint32_t k = nc_dsa_score_key(__ldg(s_row + j));
+                        if ((k & 0xFFFFFC00u) == pref2) s_pref = k;
+                    }
+                }
+                __syncthreads();
+                thresh = s_pref;
+                need_ties = 1u;
             }
         }
+    } else {
+        if (tid == 0) s_pref = thresh;
+        __syncthreads();
+        for (int j = tid; j < kv_len; j += 256) {
+            const uint32_t k = nc_dsa_score_key(__ldg(s_row + j));
+            if ((k >> 21) == b1) s_pref = k;
+        }
+        __syncthreads();
+        thresh = s_pref;
+        need_ties = 1u;
+    }
+
+    // ---- Ordered deterministic emit: 1024 elements/chunk (4 per thread), ascending j ----
+    if (tid == 0) { s_out = 0; s_ties = 0; }
+    __syncthreads();
+
+    for (int base = 0; base < kv_len; base += 1024) {
+        const uint32_t cur_ties = s_ties;
+        const uint32_t cur_out = s_out;
+        if (cur_out >= (uint32_t)topk) break;
+        const int j0 = base + tid * 4;
+        uint32_t gt_m = 0u, eq_m = 0u;
+        if (aligned4 && j0 + 3 < kv_len) {
+            const float4 v = __ldg(reinterpret_cast<const float4*>(s_row + j0));
+            const uint32_t k0 = nc_dsa_score_key(v.x), k1 = nc_dsa_score_key(v.y), k2 = nc_dsa_score_key(v.z), k3 = nc_dsa_score_key(v.w);
+            gt_m = (uint32_t)(k0 > thresh) | ((uint32_t)(k1 > thresh) << 1) | ((uint32_t)(k2 > thresh) << 2) | ((uint32_t)(k3 > thresh) << 3);
+            eq_m = (uint32_t)(k0 == thresh) | ((uint32_t)(k1 == thresh) << 1) | ((uint32_t)(k2 == thresh) << 2) | ((uint32_t)(k3 == thresh) << 3);
+        } else {
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                if (j0 + m < kv_len) {
+                    const uint32_t k = nc_dsa_score_key(__ldg(s_row + j0 + m));
+                    if (k > thresh) gt_m |= (1u << m);
+                    else if (k == thresh) eq_m |= (1u << m);
+                }
+            }
+        }
+        const uint32_t n_eq = (uint32_t)__popc(eq_m);
+        const uint32_t eq_inc = nc_dsa_warp_inc_scan(n_eq, lane);
+        if (lane == 31) s_weq[warp] = eq_inc;
+        __syncthreads();
+
+        uint32_t eq_before = cur_ties + (eq_inc - n_eq);
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) if (w < warp) eq_before += s_weq[w];
+
+        uint32_t sel_m = gt_m;
+        uint32_t e_cur = eq_before;
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if (eq_m & (1u << m)) {
+                if (e_cur < need_ties) sel_m |= (1u << m);
+                ++e_cur;
+            }
+        }
+        const uint32_t n_sel = (uint32_t)__popc(sel_m);
+        const uint32_t sel_inc = nc_dsa_warp_inc_scan(n_sel, lane);
+        if (lane == 31) s_wgt[warp] = sel_inc;
+        __syncthreads();
+
+        uint32_t out_pos = cur_out + (sel_inc - n_sel);
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) if (w < warp) out_pos += s_wgt[w];
+
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if (sel_m & (1u << m)) {
+                if ((int)out_pos < topk) dst[out_pos] = j0 + m;
+                ++out_pos;
+            }
+        }
+        if (tid == 0) {
+            uint32_t teq = 0, tsel = 0;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) { teq += s_weq[w]; tsel += s_wgt[w]; }
+            s_ties = cur_ties + teq;
+            s_out = cur_out + tsel;
+        }
+        __syncthreads();
+    }
+}
+
+// Multi-block deterministic selector for long single-row decode. Three 11+11+10 radix histogram passes run
+// across all blocks; the last arriving block scans the merged histogram and prepares the next pass. Then one
+// per-block count pass and one ordered emit pass produce ascending indices without global candidate arrays
+// or any sort. Scratch layout (uint32 words, kNcDsaTopkScratchWords = 2320 = 9280 B):
+//   [0..2047] histogram, [2048..2063] state, [2064..2191] per-block gt counts, [2192..2319] per-block eq counts.
+constexpr int kDsaTopkMbMinKv = 32768;
+constexpr int kDsaTopkMbMaxBlocks = 128;
+constexpr int kDsaTopkMbHistWords = 2048;
+constexpr int kDsaTopkMbStateWord = 2048;
+constexpr int kDsaTopkMbBlockGtWord = 2064;
+constexpr int kDsaTopkMbBlockEqWord = kDsaTopkMbBlockGtWord + kDsaTopkMbMaxBlocks;
+constexpr int kDsaTopkMbScratchWords = kDsaTopkMbBlockEqWord + kDsaTopkMbMaxBlocks;
+static_assert(kDsaTopkMbScratchWords == kNcDsaTopkScratchWords, "DSA top-k scratch constant mismatch");
+constexpr uint32_t kDsaTopkFlagDone = 1u;
+constexpr uint32_t kDsaTopkFlagThreshSet = 2u;
+
+struct NcDsaTopkState {
+    uint32_t prefix;
+    uint32_t rem;
+    uint32_t arrive;
+    uint32_t min_key;
+    uint32_t max_key;
+    uint32_t thresh;
+    uint32_t need_ties;
+    uint32_t flags;
+    uint32_t pad[8];
+};
+
+__global__ void __launch_bounds__(256, 4) k_dsa_topk_mb_init(uint32_t* __restrict__ scratch, int topk) {
+    const int tid = threadIdx.x;
+    for (int i = tid; i < kDsaTopkMbHistWords; i += 256) scratch[i] = 0u;
+    if (tid == 0) {
+        NcDsaTopkState* st = reinterpret_cast<NcDsaTopkState*>(scratch + kDsaTopkMbStateWord);
+        st->prefix = 0u;
+        st->rem = (uint32_t)topk;
+        st->arrive = 0u;
+        st->min_key = 0xffffffffu;
+        st->max_key = 0u;
+        st->thresh = 0u;
+        st->need_ties = 0u;
+        st->flags = 0u;
+    }
+}
+
+// MODE 0: 11 bits [31:21], all keys, min/max over all keys (all-equal short-circuit).
+// MODE 1: 11 bits [20:10], keys matching top 11 bits, min/max over the filtered keys.
+// MODE 2: 10 bits [9:0], keys matching top 22 bits.
+template <int MODE>
+__global__ void __launch_bounds__(256, 4) k_dsa_topk_mb_hist(
+    const float* __restrict__ scores, int kv_len, uint32_t* __restrict__ scratch,
+    int nb, int topk, int32_t* __restrict__ topk_out) {
+    constexpr int N_BINS = (MODE == 2) ? 1024 : 2048;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    NcDsaTopkState* st = reinterpret_cast<NcDsaTopkState*>(scratch + kDsaTopkMbStateWord);
+    if constexpr (MODE == 1) {
+        const uint32_t flags = *(volatile uint32_t*)&st->flags;
+        if (flags & kDsaTopkFlagDone) return;
+    } else if constexpr (MODE == 2) {
+        const uint32_t flags = *(volatile uint32_t*)&st->flags;
+        if (flags & (kDsaTopkFlagDone | kDsaTopkFlagThreshSet)) return;
+    }
+
+    const uint32_t prefix = *(volatile uint32_t*)&st->prefix;
+    const uint32_t rem_in = *(volatile uint32_t*)&st->rem;
+
+    __shared__ uint32_t s_hist[N_BINS];
+    __shared__ uint32_t s_grp[256];
+    __shared__ uint32_t s_wmin[8], s_wmax[8];
+    __shared__ uint32_t s_is_last, s_bin, s_rem, s_bmin, s_bmax;
+    constexpr bool kTrackMinMax = (MODE != 2);
+    if constexpr (!kTrackMinMax) { (void)s_wmin; (void)s_wmax; }
+    for (int b = tid; b < N_BINS; b += 256) s_hist[b] = 0u;
+    __syncthreads();
+
+    uint32_t lmin = 0xffffffffu, lmax = 0u;
+    const int stride = gridDim.x * blockDim.x;
+    for (int j = (int)blockIdx.x * blockDim.x + tid; j < kv_len; j += stride) {
+        const uint32_t k = nc_dsa_score_key(scores[j]);
+        bool use = true;
+        uint32_t bin = 0u;
+        if (MODE == 0) {
+            bin = k >> 21;
+        } else if (MODE == 1) {
+            use = (k & 0xFFE00000u) == prefix;
+            bin = (k >> 10) & 0x7ffu;
+        } else {
+            use = (k & 0xFFFFFC00u) == prefix;
+            bin = k & 0x3ffu;
+        }
+        if (use) {
+            atomicAdd(&s_hist[bin], 1u);
+            if constexpr (kTrackMinMax) {
+                if (k < lmin) lmin = k;
+                if (k > lmax) lmax = k;
+            }
+        }
+    }
+    if constexpr (kTrackMinMax) {
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const uint32_t omin = __shfl_down_sync(0xffffffffu, lmin, o);
+            const uint32_t omax = __shfl_down_sync(0xffffffffu, lmax, o);
+            if (omin < lmin) lmin = omin;
+            if (omax > lmax) lmax = omax;
+        }
+        if (lane == 0) { s_wmin[warp] = lmin; s_wmax[warp] = lmax; }
         __syncthreads();
         if (tid == 0) {
-            uint32_t rem = s_rem;
-            uint32_t chosen = 0;
-            for (int b = 127; b >= 0; --b) {
-                uint32_t c = hist[b];
-                if (c >= rem) { chosen = (uint32_t)b; break; }
-                rem -= c;
+            uint32_t bmin = s_wmin[0], bmax = s_wmax[0];
+            for (int w = 1; w < 8; ++w) {
+                if (s_wmin[w] < bmin) bmin = s_wmin[w];
+                if (s_wmax[w] > bmax) bmax = s_wmax[w];
             }
-            s_prefix = pref | (chosen << shift);
-            s_rem = rem;
-        }
-        __syncthreads();
-    }
-
-    const uint32_t thresh = s_prefix;
-    for (uint32_t i = (uint32_t)tid; i < n_cand; i += blockDim.x) {
-        uint32_t j = g_cand[i];
-        if (float_to_ordered_u32(__ldg(scores + j)) > thresh) {
-            uint32_t pos = atomicAdd(&s_wcnt, 1u);
-            if ((int)pos < topk) topk_out[pos] = (int32_t)j;
+            if (bmin != 0xffffffffu) atomicMin(&st->min_key, bmin);
+            if (bmax != 0u) atomicMax(&st->max_key, bmax);
         }
     }
     __syncthreads();
-    for (uint32_t i = (uint32_t)tid; i < n_cand; i += blockDim.x) {
-        uint32_t j = g_cand[i];
-        if (float_to_ordered_u32(__ldg(scores + j)) == thresh) {
-            uint32_t pos = atomicAdd(&s_wcnt, 1u);
-            if ((int)pos < topk) topk_out[pos] = (int32_t)j;
+    uint32_t* g_hist = scratch;
+    for (int b = tid; b < N_BINS; b += 256) {
+        const uint32_t c = s_hist[b];
+        if (c) atomicAdd(&g_hist[b], c);
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        const uint32_t old = atomicAdd(&st->arrive, 1u);
+        s_is_last = (old == (uint32_t)nb - 1u) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (!s_is_last) return;
+
+    // Last block: load the merged histogram, find the boundary bin, update or finish the state.
+    volatile const uint32_t* vh = g_hist;
+    for (int b = tid; b < N_BINS; b += 256) s_hist[b] = vh[b];
+    __syncthreads();
+    nc_dsa_find_bin_desc<N_BINS>(s_hist, s_grp, tid, rem_in, s_bin, s_rem);
+    if constexpr (kTrackMinMax) {
+        if (tid == 0) {
+            s_bmin = *(volatile uint32_t*)&st->min_key;
+            s_bmax = *(volatile uint32_t*)&st->max_key;
         }
+        __syncthreads();
+    }
+    if constexpr (MODE == 0) {
+        if (s_bmin == s_bmax) {
+            if (tid == 0) {
+                st->thresh = s_bmin;
+                st->need_ties = (uint32_t)topk;
+                st->flags |= kDsaTopkFlagDone;
+                st->arrive = 0u;
+                st->min_key = 0xffffffffu;
+                st->max_key = 0u;
+            }
+            for (int i = tid; i < topk; i += 256) topk_out[i] = i;  // kv_len > topk in this path
+        } else {
+            const uint32_t pref = s_bin << 21;
+            if (tid == 0) {
+                st->prefix = pref;
+                st->rem = s_rem;
+                st->arrive = 0u;
+                st->min_key = 0xffffffffu;
+                st->max_key = 0u;
+            }
+        }
+    } else if constexpr (MODE == 1) {
+        if (s_bmin == s_bmax) {
+            if (tid == 0) {
+                st->thresh = s_bmin;
+                st->need_ties = rem_in;
+                st->flags |= kDsaTopkFlagThreshSet;
+                st->arrive = 0u;
+                st->min_key = 0xffffffffu;
+                st->max_key = 0u;
+            }
+        } else {
+            const uint32_t pref = prefix | (s_bin << 10);
+            if (tid == 0) {
+                st->prefix = pref;
+                st->rem = s_rem;
+                st->arrive = 0u;
+                st->min_key = 0xffffffffu;
+                st->max_key = 0u;
+            }
+        }
+    } else {
+        const uint32_t th = prefix | s_bin;
+        if (tid == 0) {
+            st->thresh = th;
+            st->need_ties = s_rem;
+            st->flags |= kDsaTopkFlagThreshSet;
+            st->arrive = 0u;
+        }
+    }
+    for (int b = tid; b < N_BINS; b += 256) g_hist[b] = 0u;
+}
+
+__global__ void __launch_bounds__(256, 4) k_dsa_topk_mb_count(
+    const float* __restrict__ scores, int kv_len, uint32_t* __restrict__ scratch, int nb) {
+    const int tid = threadIdx.x;
+    NcDsaTopkState* st = reinterpret_cast<NcDsaTopkState*>(scratch + kDsaTopkMbStateWord);
+    const uint32_t flags = *(volatile uint32_t*)&st->flags;
+    if (flags & kDsaTopkFlagDone) return;
+    const uint32_t thresh = *(volatile uint32_t*)&st->thresh;
+    const int b = blockIdx.x;
+    const int chunk = (kv_len + nb - 1) / nb;
+    const int start = b * chunk;
+    const int end = min(kv_len, start + chunk);
+    uint32_t gt = 0u, eq = 0u;
+    for (int j = start + tid; j < end; j += 256) {
+        const uint32_t k = nc_dsa_score_key(scores[j]);
+        if (k > thresh) ++gt;
+        else if (k == thresh) ++eq;
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        gt += __shfl_down_sync(0xffffffffu, gt, o);
+        eq += __shfl_down_sync(0xffffffffu, eq, o);
+    }
+    __shared__ uint32_t s_gt[8], s_eq[8];
+    const int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) { s_gt[warp] = gt; s_eq[warp] = eq; }
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t g = 0u, e = 0u;
+        for (int w = 0; w < 8; ++w) { g += s_gt[w]; e += s_eq[w]; }
+        scratch[kDsaTopkMbBlockGtWord + b] = g;
+        scratch[kDsaTopkMbBlockEqWord + b] = e;
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) k_dsa_topk_mb_emit(
+    const float* __restrict__ scores, int kv_len, uint32_t* __restrict__ scratch,
+    int nb, int topk, int32_t* __restrict__ topk_out) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    NcDsaTopkState* st = reinterpret_cast<NcDsaTopkState*>(scratch + kDsaTopkMbStateWord);
+    const uint32_t flags = *(volatile uint32_t*)&st->flags;
+    if (flags & kDsaTopkFlagDone) return;
+    const uint32_t thresh = *(volatile uint32_t*)&st->thresh;
+    const uint32_t need_ties = *(volatile uint32_t*)&st->need_ties;
+    const int b = blockIdx.x;
+    const int chunk = (kv_len + nb - 1) / nb;
+    const int start = b * chunk;
+    const int end = min(kv_len, start + chunk);
+
+    __shared__ uint32_t s_base, s_quota, s_sel_end;
+    if (tid == 0) {
+        uint32_t eq_before = 0u, sel_before = 0u;
+        for (int k = 0; k < nb; ++k) {
+            const uint32_t g = scratch[kDsaTopkMbBlockGtWord + k];
+            const uint32_t e = scratch[kDsaTopkMbBlockEqWord + k];
+            const uint32_t take = (need_ties > eq_before) ? min(e, need_ties - eq_before) : 0u;
+            if (k == b) {
+                s_base = sel_before;
+                s_quota = take;
+                s_sel_end = sel_before + g + take;
+                break;
+            }
+            sel_before += g + take;
+            eq_before += e;
+        }
+    }
+    __syncthreads();
+    const uint32_t base = s_base;
+    const uint32_t quota = s_quota;
+    const uint32_t sel_end = s_sel_end;
+    if (base >= sel_end || start >= end) return;
+
+    __shared__ uint32_t s_weq[8], s_wgt[8];
+    __shared__ uint32_t s_cum_eq, s_cur_out;
+    if (tid == 0) { s_cum_eq = 0u; s_cur_out = base; }
+    __syncthreads();
+
+    for (int b0 = start; b0 < end; b0 += 1024) {
+        const uint32_t cur_eq = s_cum_eq;
+        const uint32_t cur_out = s_cur_out;
+        if (cur_out >= sel_end) break;
+        const int j0 = b0 + tid * 4;
+        uint32_t gt_m = 0u, eq_m = 0u;
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const int j = j0 + m;
+            if (j < end) {
+                const uint32_t k = nc_dsa_score_key(scores[j]);
+                if (k > thresh) gt_m |= (1u << m);
+                else if (k == thresh) eq_m |= (1u << m);
+            }
+        }
+        const uint32_t n_eq = (uint32_t)__popc(eq_m);
+        const uint32_t eq_inc = nc_dsa_warp_inc_scan(n_eq, lane);
+        if (lane == 31) s_weq[warp] = eq_inc;
+        __syncthreads();
+        uint32_t eq_before_t = cur_eq + (eq_inc - n_eq);
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) if (w < warp) eq_before_t += s_weq[w];
+        uint32_t sel_m = gt_m;
+        uint32_t e_cur = eq_before_t;
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if (eq_m & (1u << m)) {
+                if (e_cur < quota) sel_m |= (1u << m);
+                ++e_cur;
+            }
+        }
+        const uint32_t n_sel = (uint32_t)__popc(sel_m);
+        const uint32_t sel_inc = nc_dsa_warp_inc_scan(n_sel, lane);
+        if (lane == 31) s_wgt[warp] = sel_inc;
+        __syncthreads();
+        uint32_t out_pos = cur_out + (sel_inc - n_sel);
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) if (w < warp) out_pos += s_wgt[w];
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if (sel_m & (1u << m)) {
+                if ((int)out_pos < topk) topk_out[out_pos] = j0 + m;
+                ++out_pos;
+            }
+        }
+        if (tid == 0) {
+            uint32_t teq = 0u, tsel = 0u;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) { teq += s_weq[w]; tsel += s_wgt[w]; }
+            s_cum_eq = cur_eq + teq;
+            s_cur_out = cur_out + tsel;
+        }
+        __syncthreads();
+    }
+}
+
+static int nc_dsa_topk_mb_blocks(int kv_len) {
+    static const int cap = [] {
+        int sms = 0;
+#if defined(STRATA_USE_HIP)
+        (void)sms;
+        sms = 20;
+#else
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+            sms <= 0) {
+            sms = 20;
+        }
+#endif
+        int c = sms * 4;  // 256-thread kernels: 4 CTAs/SM occupancy on sm_75..sm_120
+        if (c < 32) c = 32;
+        if (c > kDsaTopkMbMaxBlocks) c = kDsaTopkMbMaxBlocks;
+        return c;
+    }();
+    int nb = (kv_len + 4095) / 4096;
+    if (nb < 1) nb = 1;
+    if (nb > cap) nb = cap;
+    return nb;
+}
+
+void nc_dsa_topk_select(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk,
+                        cudaStream_t stream, uint32_t* topk_scratch) {
+    if (T <= 0 || topk <= 0) return;
+    const int kv_len = pos_start + 1;
+    if (T == 1 && topk_scratch != nullptr && kv_len >= kDsaTopkMbMinKv && kv_len > topk) {
+        const int nb = nc_dsa_topk_mb_blocks(kv_len);
+        k_dsa_topk_mb_init<<<1, 256, 0, stream>>>(topk_scratch, topk);
+        k_dsa_topk_mb_hist<0><<<nb, 256, 0, stream>>>(scores, kv_len, topk_scratch, nb, topk, topk_out);
+        k_dsa_topk_mb_hist<1><<<nb, 256, 0, stream>>>(scores, kv_len, topk_scratch, nb, topk, topk_out);
+        k_dsa_topk_mb_hist<2><<<nb, 256, 0, stream>>>(scores, kv_len, topk_scratch, nb, topk, topk_out);
+        k_dsa_topk_mb_count<<<nb, 256, 0, stream>>>(scores, kv_len, topk_scratch, nb);
+        k_dsa_topk_mb_emit<<<nb, 256, 0, stream>>>(scores, kv_len, topk_scratch, nb, topk, topk_out);
+    } else {
+        k_dsa_topk_single<<<T, 256, 0, stream>>>(scores, stride, topk_out, pos_start, topk);
     }
 }
 
@@ -3057,21 +3501,7 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
 
     if (scores_only) return;
     if (g_dsa_probe) g_dsa_probe(2);
-    if (T == 1 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
-        uint32_t* g_hist = topk_scratch;
-        uint32_t* g_meta = topk_scratch + 2048;
-        uint32_t* g_cand = topk_scratch + 2052;
-        cudaMemsetAsync(g_hist, 0, 2048 * sizeof(uint32_t), stream);
-        int nb = (max_kv + 4095) / 4096;
-        if (nb > 82) nb = 82;
-        k_dsa_hist11<<<nb, 256, 0, stream>>>(score_scratch, max_kv, g_hist);
-        k_dsa_find_bin11<<<1, 256, 0, stream>>>(g_hist, g_meta, topk);
-        k_dsa_emit11<<<nb, 256, 0, stream>>>(score_scratch, max_kv, topk, g_meta, topk_out, g_cand);
-        k_dsa_finish11<<<1, 256, 0, stream>>>(score_scratch, topk, g_meta, topk_out, g_cand);
-    } else {
-        k_dsa_radix_topk<<<T, 256, 0, stream>>>(
-            score_scratch, max_kv, topk_out, pos_start, topk);
-    }
+    nc_dsa_topk_select(score_scratch, max_kv, topk_out, pos_start, T, topk, stream, topk_scratch);
     if (g_dsa_probe) g_dsa_probe(3);
 }
 

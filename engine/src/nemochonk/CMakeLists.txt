@@ -200,6 +200,19 @@ if(UNIX AND NCX_FLEET_RPATH)
   target_link_options(ncx PRIVATE "LINKER:--disable-new-dtags" "LINKER:-rpath,$ORIGIN:$ORIGIN/lib")
 endif()
 
+# Deterministic DSA top-2048 selection differential test: runs the production selection kernels on
+# synthetic score matrices against an exact CPU reference (no model load).
+if(NOT NEMOCHONK_HIP)
+  add_executable(ncx_dsa_topk_diff_test ncx/ncx_dsa_topk_diff_test.cu)
+  target_include_directories(ncx_dsa_topk_diff_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(ncx_dsa_topk_diff_test PRIVATE nemochonk_core)
+  target_compile_options(ncx_dsa_topk_diff_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>)
+  if(_nc_standalone OR STRATA_BUILD_TESTS)
+    add_test(NAME ncx_dsa_topk_diff_test COMMAND $<TARGET_FILE:ncx_dsa_topk_diff_test>)
+    set_tests_properties(ncx_dsa_topk_diff_test PROPERTIES TIMEOUT 600)
+  endif()
+endif()
+
 # ---- ncx CPU routed experts (nc-cuda lane): compute VRAM-pool misses in place on the CPU from RAM slabs ----
 # Baseline TU (pool, scalar kernels, dispatch) + AVX2 / AVX-512 TUs with per-file flags, chosen at runtime.
 set(_ncx_cpuexp_srcs ncx/ncx_cpu_expert.cpp)
