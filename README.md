@@ -9,6 +9,8 @@ Download quantized packs (`Speed` 42.00 GiB, `Quality` 47.73 GiB) and `tokenizer
 - **Base (`mistralai/NemoChonk-Nano-95B-A7B-Preview`):** [`DewDgiP/NemoChonk-Nano-95B-A7B-Preview-Strata-6gb`](https://huggingface.co/DewDgiP/NemoChonk-Nano-95B-A7B-Preview-Strata-6gb)
 - **Heretic / abliterated (`synthetic0x/NemoChonk-Nano-95B-A7B-Heretic`):** [`DewDgiP/NemoChonk-Nano-95B-A7B-Heretic-Strata-6gb`](https://huggingface.co/DewDgiP/NemoChonk-Nano-95B-A7B-Heretic-Strata-6gb)
 
+Example (base `Speed` pack; for `Heretic`, use the repo ID and filenames from its model card):
+
 ```sh
 hf download DewDgiP/NemoChonk-Nano-95B-A7B-Preview-Strata-6gb \
   --include "NemoChonk-Nano-95B-A7B-Speed.strata" \
