@@ -73,8 +73,13 @@ static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
 
 static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
     const double t0 = e.prof ? now_s() : 0.0;
+    const bool rewind = (e.pos != (int)c.toks.size());
     size_t off = 0;
     for (auto& l : e.L) {
+        if (l.mixer == 2) {
+            if (rewind) l.dsa.idx_cache_low = l.dsa.idx_cache_high = 0;
+            continue;
+        }
         if (l.mixer != 1) continue;
         const uint8_t* b = c.blob.data() + off;
         CK(cudaMemcpyAsync(l.gdp.q_conv, b, (size_t)DQ * 6, cudaMemcpyHostToDevice, e.st));
@@ -324,7 +329,8 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
         if ((int)live.size() < park_min_tokens) return false;
         if (!live_valid()) return false;
         for (Dsa* d : dsa_layers) {
-            if (!d->h_k || !d->h_v || !d->ikc) {
+            const bool idx_ok = e.idx_offload ? (d->h_ik != nullptr) : (d->ikc != nullptr);
+            if (!d->h_k || !d->h_v || !idx_ok) {
                 std::fprintf(stderr, "[ncx] conversation park: KV offload buffers are missing; skipped\n");
                 return false;
             }
@@ -436,7 +442,11 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
             uint8_t* dst_kv = entry.kv.data() + j * 2 * kv_L;
             std::memcpy(dst_kv, d.h_k, kv_L);
             std::memcpy(dst_kv + kv_L, d.h_v, kv_L);
-            CK(cudaMemcpy(entry.ik.data() + j * ik_L, d.ikc, ik_L, cudaMemcpyDeviceToHost));
+            if (e.idx_offload) {
+                std::memcpy(entry.ik.data() + j * ik_L, d.h_ik, ik_L);
+            } else {
+                CK(cudaMemcpy(entry.ik.data() + j * ik_L, d.ikc, ik_L, cudaMemcpyDeviceToHost));
+            }
         }
         entry.used = ++clock;
         entry.bytes = (uint64_t)entry.toks.capacity() * sizeof(int) +
@@ -467,7 +477,11 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
             const uint8_t* src = it->kv.data() + j * 2 * kv_L;
             std::memcpy(d.h_k, src, R * park_kv_row);
             std::memcpy(d.h_v, src + kv_L, R * park_kv_row);
-            CK(cudaMemcpy(d.ikc, it->ik.data() + j * ik_L, R * park_idx_row, cudaMemcpyHostToDevice));
+            if (e.idx_offload) {
+                std::memcpy(d.h_ik, it->ik.data() + j * ik_L, R * park_idx_row);
+            } else {
+                CK(cudaMemcpy(d.ikc, it->ik.data() + j * ik_L, R * park_idx_row, cudaMemcpyHostToDevice));
+            }
         }
         kv_tokens.assign(chosen.toks.begin(), chosen.toks.end());
         ncx_ckpt_restore(e, chosen);

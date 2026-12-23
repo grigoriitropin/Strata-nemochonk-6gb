@@ -51,4 +51,5 @@ python3 tools/nemochonk_pack_audit.py --file PACK --verify-sha256
 - No stubs, placeholders or dead code; removed features must be rejected explicitly.
 - Keep `git diff --check` clean.
 - Do not commit or push without explicit instruction.
+- When porting or adapting code or fixes from upstream (`Niko1221/Strata`), credit the source in the commit message body (e.g. `Adapted from Niko1221/Strata@<sha> (#<issue/PR>)`) and preserve any third-party license/NOTICE entries.
 - Update tests when behavior changes; keep changes uncommitted unless asked.

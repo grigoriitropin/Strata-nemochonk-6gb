@@ -46,6 +46,7 @@
 #include <deque>
 #include <exception>
 #include <iostream>
+#include <iomanip>
 #include <limits>
 #include <list>
 #include <mutex>
@@ -578,6 +579,21 @@ static uint64_t kv_offload_host_pageable_bytes_for(int max_ctx) {
 static uint64_t kv_offload_host_total_bytes_for(int ndsa, int max_ctx, int tmax, int work_rows, NcKvType kv_type) {
     return kv_offload_host_pinned_bytes_for(ndsa, max_ctx, tmax, work_rows, kv_type) + kv_offload_host_pageable_bytes_for(max_ctx);
 }
+// Indexer key cache row: BF16 = IDX_HD * 2 = 256 B; Q8_0 symmetric block-32 = 4 * 34 = 136 B.
+static inline uint64_t idx_key_row_bytes(NcKvType type) {
+    return type == NcKvType::Q8_0 ? (uint64_t)(IDX_HD / 32) * 34ull : (uint64_t)IDX_HD * 2ull;
+}
+
+// Partial indexer-key offload (NCX_IDX_OFFLOAD=1): full key history in pinned mapped host RAM per DSA layer,
+// one recent ring cache per layer in VRAM, current chunk rows read in place from the row scratch.
+static uint64_t idx_offload_host_bytes_for(int ndsa, int max_ctx, NcKvType idx_type) {
+    if (ndsa <= 0 || max_ctx <= 0) return 0;
+    return (uint64_t)ndsa * (uint64_t)max_ctx * idx_key_row_bytes(idx_type);
+}
+static uint64_t idx_offload_vram_bytes_for(int ndsa, int cache_tokens, NcKvType idx_type) {
+    if (ndsa <= 0 || cache_tokens <= 0) return 0;
+    return (uint64_t)ndsa * (uint64_t)cache_tokens * idx_key_row_bytes(idx_type);
+}
 
 // Batched BF16 row gather for the offload work buffer: one warp copies one 512-byte row (K and V, 32 uint4 loads/stores).
 // Source priority: current chunk device scratch -> this layer's recent ring cache -> mapped host history.
@@ -977,15 +993,191 @@ struct KvOffloadConfig {
 // the st stream serializes the next layer's arena users after the previous attention. The tail
 // waits ev_kv_tail on st, so the arena is free for st writers (wscratch/xs.a/gdp_wy/next indexer,
 // or f16tc d_a16) before they run.
-// Indexer key cache row: BF16 = IDX_HD * 2 = 256 B; Q8_0 symmetric block-32 = 4 * 34 = 136 B.
-static inline uint64_t idx_key_row_bytes(NcKvType type) {
-    return type == NcKvType::Q8_0 ? (uint64_t)(IDX_HD / 32) * 34ull : (uint64_t)IDX_HD * 2ull;
-}
 
 struct SharedScratchLayout {
     uint64_t xs_a = 0, gdp_wy = 0, idx_scores = 0, idx_topk = 0, wscratch = 0;
     uint64_t idx_topk_off = 0, wscratch_off = 0, total = 0;
+    bool xs_a_included = true;
 };
+
+// Row scratch layout (device memory): every per-row buffer lives in one 256-byte-aligned arena. Buffers whose
+// lifetimes do not overlap are overlaid explicitly. Name offsets are the only layout authority shared by the
+// planner (plan --gpu-actual) and alloc_row_scratch().
+//
+// Lifetime groups, all stream-ordered on the compute stream when expert_overlay is enabled:
+//   - GDP mixer, DSA mixer and dense/shared FFN intermediates are mutually exclusive per layer;
+//   - embedding staging/rows run before the first layer;
+//   - router scratch and the pre-mixer shortcut run before the mixer (and before the routed expert phase);
+//   - with expert_overlay (no Decode-overlapped mixer), the whole mixer/FFN/router/embedding union is carved from
+//     the head of xs.h, which is only live during the routed expert phase; xs.h stays reserved at its full
+//     [T, TOPK, IDIM] float size. On cards whose shortcut-overlap mode can run the mixer on a second stream
+//     beside the experts, the union is allocated separately and xs.* stays disjoint.
+// The normalized hidden buffer is reused sequentially as d_mixer, d_ffn_in and d_ffn_out.
+struct RowScratchLayout {
+    uint64_t total = 0;
+    bool expert_overlay = false;
+    uint64_t union_base = 0, union_bytes = 0;
+    uint64_t normed = 0, shortcut = 0, router = 0;
+    uint64_t emb_raw = 0, streams = 0, emb = 0, mixer = 0, ffn_in = 0, ffn_out = 0;
+    uint64_t shared_out = 0, routed_out = 0, shared_inter = 0, dense_inter = 0;
+    uint64_t gdp_fused = 0, gdp_q = 0, gdp_k = 0, gdp_v = 0, gdp_qc = 0, gdp_kc = 0, gdp_vc = 0;
+    uint64_t gdp_gate = 0, gdp_decay = 0, gdp_beta = 0, gdp_o = 0, gdp_onorm = 0;
+    uint64_t dsa_q = 0, dsa_k = 0, dsa_v = 0, kq = 0, vq = 0, dsa_o = 0;
+    uint64_t idx_qin = 0, idx_q = 0, idx_k = 0, idx_kn = 0, idx_w = 0, idx_topk = 0;
+    uint64_t split_o = 0, split_ml = 0, topk_ids = 0, topk_wts = 0;
+    uint64_t latent = 0, zroute = 0, znorm = 0;
+    uint64_t xs_h = 0, xs_y = 0, xs_aq = 0, xs_as = 0;
+    uint64_t final_h = 0, pairs = 0;
+};
+
+static RowScratchLayout row_scratch_layout(uint64_t T, uint64_t emb_rb, bool kv_q8, bool expert_overlay) {
+    auto al = [](uint64_t x) { return (x + 255ull) & ~255ull; };
+    RowScratchLayout l;
+    l.expert_overlay = expert_overlay;
+    const uint64_t row_h = T * (uint64_t)H * 2ull;
+    const uint64_t row_lat = T * (uint64_t)LAT * 2ull;
+    const uint64_t row_emb = T * emb_rb;
+
+    // ---- GDP mixer scratch ----
+    uint64_t g = 0;
+    auto gnext = [&](uint64_t bytes) { const uint64_t o = al(g); g = o + bytes; return o; };
+    const uint64_t off_fused = gnext(T * (uint64_t)GDP_FUSED * 2ull);
+    const uint64_t off_gq = gnext(T * (uint64_t)DQ * 2ull);
+    const uint64_t off_gk = gnext(T * (uint64_t)DK * 2ull);
+    const uint64_t off_gv = gnext(T * (uint64_t)DV * 2ull);
+    const uint64_t off_ggate = gnext(T * (uint64_t)DG * 2ull);
+    const uint64_t off_gdecay = gnext(T * (uint64_t)DD * 2ull);
+    const uint64_t off_gbeta = gnext(T * (uint64_t)DB * 2ull);
+    const uint64_t off_go = gnext(T * (uint64_t)DG * 2ull);
+    const uint64_t off_gonorm = gnext(T * (uint64_t)DG * 2ull);
+    // Conv outputs qc/kc/vc overlay the post-split fused projection (same stream order; T == 1 fallback
+    // redirects qc/kc/vc to the unused q/k/v projections in run_gdp()).
+    uint64_t qc_off = off_fused;
+    uint64_t kc_off = qc_off + al(T * (uint64_t)DQ * 2ull);
+    uint64_t vc_off = kc_off + al(T * (uint64_t)DK * 2ull);
+    const uint64_t gdp_end = vc_off + T * (uint64_t)DV * 2ull;
+    if (gdp_end > off_fused + T * (uint64_t)GDP_FUSED * 2ull) {
+        // Cannot happen for the fixed GDP dimensions; keep the layout fail-closed if they ever change.
+        std::fprintf(stderr, "[ncx] GDP scratch overlay overflow: %llu > %llu\n",
+                     (unsigned long long)gdp_end, (unsigned long long)(off_fused + T * (uint64_t)GDP_FUSED * 2ull));
+        std::exit(2);
+    }
+    const uint64_t gdp_total = al(g);
+
+    // ---- DSA mixer scratch ----
+    uint64_t d = 0;
+    auto dnext = [&](uint64_t bytes) { const uint64_t o = al(d); d = o + bytes; return o; };
+    const uint64_t off_dsaq = dnext(T * (uint64_t)ATT_HEADS * ATT_HD * 2ull);
+    const uint64_t off_dsak = dnext(T * (uint64_t)ATT_HD * 2ull);
+    const uint64_t off_dsav = dnext(T * (uint64_t)ATT_HD * 2ull);
+    uint64_t off_kq = 0, off_vq = 0;
+    if (kv_q8) {
+        const uint64_t qb = (uint64_t)(ATT_HD / 32) * 34ull;
+        off_kq = dnext(T * qb);
+        off_vq = dnext(T * qb);
+    }
+    const uint64_t off_dsao = dnext(T * (uint64_t)ATT_HEADS * ATT_HD * 2ull);
+    const uint64_t off_idxqin = dnext(T * (uint64_t)H * 2ull);
+    const uint64_t off_idxq = dnext(T * (uint64_t)IDX_HEADS * IDX_HD * 2ull);
+    const uint64_t off_idxk = dnext(T * (uint64_t)IDX_HD * 2ull);
+    const uint64_t off_idxkn = dnext(T * (uint64_t)IDX_HD * 2ull);
+    const uint64_t off_idxw = dnext(T * (uint64_t)IDX_HEADS * 2ull);
+    const uint64_t off_idxtopk = dnext(T * (uint64_t)DSA_TOPK * 4ull);
+    const uint64_t split_slots = std::max<uint64_t>(T, 256ull);
+    const uint64_t off_split_o = dnext(split_slots * (uint64_t)ATT_HEADS * ATT_HD * 4ull);
+    const uint64_t off_split_ml = dnext(split_slots * (uint64_t)ATT_HEADS * 2ull * 4ull);
+    const uint64_t dsa_total = al(d);
+
+    // ---- FFN intermediates, embeddings, pre-mixer shortcut/router ----
+    const uint64_t dense_inter_b = T * 12288ull * 2ull;
+    const uint64_t shared_inter_b = T * (uint64_t)IDIM * 2ull;
+    const uint64_t ffn_b = std::max(dense_inter_b, shared_inter_b);
+    const uint64_t shortcut_b = row_h;
+    const uint64_t router_b = T * (uint64_t)NEXP * 4ull;
+    const uint64_t emb_b = al(row_emb) + al(row_h);
+    const uint64_t shortcut_router_b = al(shortcut_b) + al(router_b);
+    const uint64_t union_bytes = al(std::max(std::max(gdp_total, dsa_total),
+                                              std::max(std::max(ffn_b, emb_b), shortcut_router_b)));
+    const uint64_t normed_b = row_h;
+
+    uint64_t off = 0;
+    uint64_t shortcut_abs = 0, router_abs = 0;
+    if (expert_overlay) {
+        // xs.h hosts the time-sliced mixer/FFN/embedding union at its head and keeps its full expert size.
+        const uint64_t xsh_b = T * (uint64_t)TOPK * IDIM * 4ull;
+        const uint64_t need = union_bytes + al(normed_b);
+        off = al(std::max(xsh_b, need));
+        l.xs_h = 0;
+        l.union_base = 0;
+        l.union_bytes = union_bytes;
+        l.normed = union_bytes;
+        shortcut_abs = 0;
+        router_abs = al(shortcut_b);
+    } else {
+        l.union_base = 0;
+        l.union_bytes = union_bytes;
+        off = union_bytes;
+        l.normed = off; off += al(normed_b);
+        shortcut_abs = off; off += al(shortcut_b);
+        router_abs = off; off += al(router_b);
+        // xs.h is allocated with the other expert scratch below.
+    }
+    auto U = [&](uint64_t local) { return l.union_base + local; };
+    l.gdp_fused = U(off_fused);
+    l.gdp_q = U(off_gq);
+    l.gdp_k = U(off_gk);
+    l.gdp_v = U(off_gv);
+    l.gdp_qc = U(qc_off);
+    l.gdp_kc = U(kc_off);
+    l.gdp_vc = U(vc_off);
+    l.gdp_gate = U(off_ggate);
+    l.gdp_decay = U(off_gdecay);
+    l.gdp_beta = U(off_gbeta);
+    l.gdp_o = U(off_go);
+    l.gdp_onorm = U(off_gonorm);
+    l.dsa_q = U(off_dsaq);
+    l.dsa_k = U(off_dsak);
+    l.dsa_v = U(off_dsav);
+    l.kq = kv_q8 ? U(off_kq) : 0;
+    l.vq = kv_q8 ? U(off_vq) : 0;
+    l.dsa_o = U(off_dsao);
+    l.idx_qin = U(off_idxqin);
+    l.idx_q = U(off_idxq);
+    l.idx_k = U(off_idxk);
+    l.idx_kn = U(off_idxkn);
+    l.idx_w = U(off_idxw);
+    l.idx_topk = U(off_idxtopk);
+    l.split_o = U(off_split_o);
+    l.split_ml = U(off_split_ml);
+    l.dense_inter = U(0);
+    l.shared_inter = U(0);
+    l.emb_raw = U(0);
+    l.emb = U(al(row_emb));
+    l.mixer = l.normed;
+    l.ffn_in = l.normed;
+    l.ffn_out = l.normed;
+    l.shortcut = shortcut_abs;
+    l.router = router_abs;
+
+    // ---- always-live per-row buffers and expert scratch ----
+    auto next = [&](uint64_t bytes) { const uint64_t o = al(off); off = o + bytes; return o; };
+    l.streams = next(T * (uint64_t)R * H * 4ull);
+    l.shared_out = next(row_h);
+    l.routed_out = next(row_h);
+    l.topk_ids = next(T * (uint64_t)TOPK * 4ull);
+    l.topk_wts = next(T * (uint64_t)TOPK * 4ull);
+    l.latent = next(row_lat);
+    l.zroute = next(row_lat);
+    l.znorm = next(row_lat);
+    l.final_h = next(row_h);
+    l.pairs = next(T * (uint64_t)TOPK * 4ull);
+    if (!expert_overlay) l.xs_h = next(T * (uint64_t)TOPK * IDIM * 4ull);
+    l.xs_y = next(T * (uint64_t)TOPK * LAT * 4ull);
+    l.xs_aq = next(T * (uint64_t)TOPK * EXPERT_AQ_COLS);
+    l.xs_as = next(T * (uint64_t)TOPK * EXPERT_AS_COLS * 4ull);
+    l.total = al(off);
+    return l;
+}
 
 // Indexer score rows needed for one tile: pp_begin can borrow a prefill chunk larger than Tmax
 // (for Tmax > 8), and the indexer loop processes chunks of up to IDX_TILE queries.
@@ -996,11 +1188,13 @@ static int shared_idx_score_rows(int tmax, int pp_max) {
 }
 
 static SharedScratchLayout shared_scratch_layout(int tmax, int max_ctx, int wy_sub_tokens, uint64_t wscratch_elems,
-                                                 bool wscratch_on, bool share_xs_wscratch, int pp_max) {
+                                                 bool wscratch_on, bool share_xs_wscratch, int pp_max,
+                                                 bool include_xs_a) {
     SharedScratchLayout l;
     const uint64_t T = (uint64_t)std::max(tmax, 0);
     const uint64_t C = (uint64_t)std::max(max_ctx, 0);
     l.xs_a = T * (uint64_t)TOPK * (uint64_t)IDIM * 4ull;
+    l.xs_a_included = include_xs_a;
     l.gdp_wy = (uint64_t)nc_gdp_wy_workspace_bytes(wy_sub_tokens, GDP_HEADS);
     l.idx_scores = (uint64_t)shared_idx_score_rows(tmax, pp_max) * C * 4ull;
     // Deterministic DSA top-k scratch: fixed kNcDsaTopkScratchWords uint32 words (9280 B) for the
@@ -1008,8 +1202,8 @@ static SharedScratchLayout shared_scratch_layout(int tmax, int max_ctx, int wy_s
     l.idx_topk = (uint64_t)kNcDsaTopkScratchWords * 4ull;
     l.wscratch = wscratch_on ? wscratch_elems * 2ull : 0ull;
     l.idx_topk_off = align_up_256(l.idx_scores);
-    const uint64_t main_bytes = std::max(std::max(l.xs_a, l.gdp_wy),
-                                         std::max(l.idx_scores, l.idx_topk_off + l.idx_topk));
+    uint64_t main_bytes = std::max(l.gdp_wy, std::max(l.idx_scores, l.idx_topk_off + l.idx_topk));
+    if (include_xs_a) main_bytes = std::max(main_bytes, l.xs_a);
     if (share_xs_wscratch) {
         l.wscratch_off = 0;
         l.total = std::max(main_bytes, l.wscratch);
@@ -1048,10 +1242,12 @@ struct Dsa {
     QLin wq, wo;
     bf16 *wk = nullptr, *wv = nullptr, *idx_wk = nullptr, *idx_wq_b = nullptr, *idx_wp = nullptr;
     bf16 *qn_w = nullptr, *qn_b = nullptr, *kn_w = nullptr, *kn_b = nullptr;
-    void *kc = nullptr, *vc = nullptr, *ikc = nullptr;  // offload: kc/vc are the recent ring cache, ikc stays full VRAM
+    void *kc = nullptr, *vc = nullptr, *ikc = nullptr;  // offload: kc/vc are the recent ring cache, ikc full VRAM or recent ring
     uint8_t *h_k = nullptr, *h_v = nullptr;             // pinned mapped host history [max_ctx, row_bytes]
     uint8_t *d_hk = nullptr, *d_hv = nullptr;           // device pointers to the mapped history for the gather kernel
     size_t cache_low = 0, cache_high = 0;               // valid contiguous ring window [cache_low, cache_high)
+    uint8_t *h_ik = nullptr, *d_hik = nullptr;          // indexer key history in pinned mapped host RAM [max_ctx, idx_row]
+    size_t idx_cache_low = 0, idx_cache_high = 0;       // valid contiguous indexer ring window [idx_cache_low, idx_cache_high)
     int dsa_idx = 0;                                     // index among DSA layers (NCX_QCHECK shadow buffers)
 };
 struct Layer {
@@ -1088,6 +1284,42 @@ static inline uint32_t gpu_slab_bytes(const ncx::Expert& x) {
     const uint32_t w1 = x.c1 == ncx::C_MXFP4_R1D2 ? kW1MxBytes : x.w2off;
     const uint32_t w2 = x.c2 == ncx::C_MXFP4_W2_R1D2 ? kW2MxBytes : (x.bytes - x.w2off);
     return w1 + w2;
+}
+
+// Mirror super_alloc(): largest S in [2, 8] whose borrowed row-scratch footprint fits the tail of the
+// planned hot slots. Used by plan --gpu-actual diagnostics (NCX_PLAN_DETAIL).
+static int plan_max_super_s(const ncx::Pack& pack, int nhot, int nscratch, int T) {
+    if (T <= 8 || nhot <= 0 || nscratch < 1) return 0;
+    std::vector<int> order(pack.experts.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return pack.experts[(size_t)a].p_hit > pack.experts[(size_t)b].p_hit; });
+    std::vector<uint64_t> hot_off;
+    hot_off.reserve((size_t)nhot);
+    uint64_t off = 0;
+    for (int i = 0; i < nhot && i < (int)order.size(); ++i) {
+        hot_off.push_back(off);
+        off += gpu_slab_bytes(pack.experts[(size_t)order[(size_t)i]]);
+    }
+    if ((int)hot_off.size() != nhot || nhot == 0) return 0;
+    const uint64_t hot_end = off;
+    auto al = [](uint64_t b) { return (b + 255ull) & ~255ull; };
+    const uint64_t P = (uint64_t)T * TOPK;
+    int best = 0;
+    for (int S = 2; S <= 8; ++S) {
+        const uint64_t b_streams = al((uint64_t)(S - 1) * T * R * H * 4ull);
+        const uint64_t b_latent = al((uint64_t)(S - 1) * T * LAT * 2ull);
+        const uint64_t b_y = al((uint64_t)(S - 1) * P * LAT * 4ull);
+        const uint64_t b_ids = al((uint64_t)S * P * 4ull);
+        const uint64_t b_wts = al((uint64_t)S * P * 4ull);
+        const uint64_t b_final = al((uint64_t)S * T * H * 2ull);
+        if (b_y < b_final) continue;
+        const uint64_t need = b_streams + b_latent + b_y + b_ids + b_wts;
+        int k = nhot - 1;
+        while (k > 0 && hot_end - al(hot_off[(size_t)k]) < need) --k;
+        const uint64_t start = al(hot_off[(size_t)k]);
+        if (hot_end - start >= need) best = S;
+    }
+    return best;
 }
 
 struct Tier {
@@ -1225,6 +1457,8 @@ struct Engine {
     // BF16 KV offload (NCX_KV_OFFLOAD=1): full K/V history stays in pinned mapped host RAM; each DSA layer keeps
     // a bounded ring cache in VRAM plus double-buffered dense gather work buffers for selected sparse positions.
     KvOffloadConfig kvoff;
+    bool idx_offload = false;             // NCX_IDX_OFFLOAD=1: BF16 indexer keys half-resident (VRAM ring + host history)
+    int idx_cache_tokens = 0;             // NCX_IDX_CACHE_TOKENS (0 = no ring, current chunk only in VRAM)
     int kv_work_rows_requested = kKvWorkRowsMax;
     KvWorkLayout kv_work;                 // effective Ucap + placement chosen from the shared scratch arena
     bool kv_stats_requested = false;      // bench decode reports need the KV counters even without NCX_PROF
@@ -2151,6 +2385,28 @@ struct Engine {
         return !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
 #endif
     }
+    // True when the active expert path reads ExpertScratch::a (TF32/HIP grouped prefill, old FP16 grouped
+    // prefill, or the sm_120 block-scaled fallback), or when the sm_70/sm_75 trunk aliases d_a16 into it.
+    // On sm_80+ INT8 grouped prefill the activation planes live in aq/as and a stays unused.
+    bool expert_scratch_a_needed() const {
+#if defined(STRATA_USE_HIP)
+        return true;
+#else
+        if (!arch_ready) return true;  // offline plan has no probed arch: keep the conservative layout
+        if (f16tc_possible()) return true;
+        if (arch.sm >= 70 && arch.sm < 80) return true;  // oldtc grouped FP16 path
+        if (acfg.grouped_prefill) {
+            if (acfg.bw_experts) return true;
+            if (acfg.grouped_i8 <= 0) return true;  // TF32 grouped path
+        }
+        return false;
+#endif
+    }
+    // The mixer/FFN/embedding row scratch aliases the head of xs.h only when the decode shortcut-overlap path
+    // cannot run the mixer on a second stream concurrently with routed experts (and not in two-GPU peer mode).
+    bool mixer_expert_overlay() const {
+        return peer_dev < 0 && !acfg.shortcut_overlap;
+    }
     void* trunk_alloc_bytes(size_t bytes, size_t* acct) {
         const size_t off = (trunk_arena_used + 255u) & ~(size_t)255u;
         if (!d_trunk_arena || off + bytes > trunk_arena_bytes) {
@@ -2514,17 +2770,26 @@ struct Engine {
         uint64_t expert_bank_bytes = 0;
         uint64_t staging_ring_request = 0;
         std::string error;
+        // Audit detail (populated by build_mem_estimate; NCX_PLAN_DETAIL only reports it).
+        int ndsa = 0, ngdp = 0, moe_layers = 0;
+        uint64_t emb_rb = 0, row_total = 0, logit_rows = 1, idx_host = 0;
+        bool use_pp = false;
+        SharedScratchLayout ssl;
+        RowScratchLayout rsl;
+        std::vector<std::pair<std::string, uint64_t>> state_detail;
+        std::vector<std::pair<std::string, uint64_t>> scratch_detail;
     };
     struct Plan {
         double service = 0, trunk = 0, state = 0, scratch = 0, allocator = 0, pinned = 0, experts = 0;
         double total = 0, budget = 0, free_after = 0, reserve = 0, headroom = 0;
-        uint64_t experts_bytes = 0;
+        uint64_t experts_bytes = 0, max_slab = 0;
         bool full = false;
         int nslots = 0;
         int nhot = 0;
         bool ok = true;
         bool actual = false;
         std::string error;
+        std::string detail_json;
         // Host RAM plan/diagnostics (populated by make_plan; pageable/pack counts are runtime-predicted in pool mode).
         ncx::rambudget::HostBudgetResult host;
         double ram_available = 0, ram_reserve = 0, ram_budget = 0, ram_mandatory = 0, ram_expert_budget = 0;
@@ -2552,6 +2817,7 @@ struct Engine {
     bool budget_cpu_mapped() const;
     void log_host_ram_summary() const;
     uint64_t kv_offload_host_total_bytes() const;
+    uint64_t idx_offload_host_total_bytes() const;
     void alloc_kv_offload_buffers();
     void sync_kv_offload_stats();
     void log_kv_offload_stats(const char* tag);
@@ -2562,6 +2828,7 @@ struct Engine {
     bool ensure_stage();
     std::unique_ptr<PPReadPool> prefill_read_pool;  // readahead workers for prefill (see fetch_prefill_readahead)
     bool build_mem_estimate(bool kv_is_elastic, bool pp_supported, MemEstimate& e);
+    std::string plan_detail_json(const MemEstimate& e) const;
     Plan make_plan(uint64_t budget_total_bytes, uint64_t used_now_bytes, bool actual);
     Plan plan_actual();
     Plan plan(double total_gib, double cap_gib);
@@ -2677,7 +2944,7 @@ ncx::rambudget::HostBudgetInputs Engine::host_budget_inputs() const {
         if (std::isfinite(parsed) && parsed >= 0.0) keep_gib = parsed;
     }
     in.keep_gib = keep_gib;
-    in.kv_host = kv_offload_host_total_bytes();
+    in.kv_host = kv_offload_host_total_bytes() + idx_offload_host_total_bytes();
     in.embeddings = embedding_host_bytes();
     if (serve_max_ckpts > 0) {
         // Live serve checkpoints (see ncx_ckpt_save/ncx_ckpt_bytes in ncx_serve.inc).
@@ -2704,13 +2971,19 @@ ncx::rambudget::HostBudgetInputs Engine::host_budget_inputs() const {
     if (!kvoff.on && qcheck) metadata += (uint64_t)max_ctx * sizeof(int32_t);
     in.pageable_fixed = metadata;
     in.load_peak = pack.sec_len[1] + in.embeddings + h_emb_raw_b +
-                   (kvoff.on ? kv_offload_history_bytes_for(count_dsa_layers(), max_ctx, kv_type) : 0);
+                   (kvoff.on ? kv_offload_history_bytes_for(count_dsa_layers(), max_ctx, kv_type) : 0) +
+                   idx_offload_host_total_bytes();
     return in;
 }
 
 uint64_t Engine::kv_offload_host_total_bytes() const {
     if (!kvoff.on) return 0;
     return kv_offload_host_total_bytes_for(count_dsa_layers(), max_ctx, Tmax, kv_work.rows, kv_type);
+}
+
+uint64_t Engine::idx_offload_host_total_bytes() const {
+    if (!idx_offload) return 0;
+    return idx_offload_host_bytes_for(count_dsa_layers(), max_ctx, idx_type);
 }
 
 double Engine::host_allocated_gib() const {
@@ -2774,6 +3047,8 @@ void Engine::log_host_ram_summary() const {
 bool Engine::resolve_kv_offload(std::string& err) {
     kvoff = KvOffloadConfig{};
     kv_verify = false;
+    idx_offload = false;
+    idx_cache_tokens = 0;
     idx_type = NcKvType::BF16;
     kv_type = NcKvType::BF16;
     dump_topk_path.clear();
@@ -2820,6 +3095,35 @@ bool Engine::resolve_kv_offload(std::string& err) {
             err = "NCX_QCHECK=1 requires NCX_KV_OFFLOAD=0 and NCX_ELASTIC_KV=0";
             return false;
         }
+    }
+    idx_offload = env_flag_enabled("NCX_IDX_OFFLOAD");
+    if (idx_offload) {
+        if (idx_type != NcKvType::BF16) {
+            err = "NCX_IDX_OFFLOAD=1 requires NCX_IDX_TYPE=bf16";
+            return false;
+        }
+        if (qcheck) {
+            err = "NCX_IDX_OFFLOAD=1 is incompatible with NCX_QCHECK=1";
+            return false;
+        }
+#if defined(STRATA_USE_HIP)
+        err = "NCX_IDX_OFFLOAD=1 is not supported in the HIP build";
+        return false;
+#endif
+        if (env_flag_enabled("NCX_ELASTIC_KV")) {
+            err = "NCX_IDX_OFFLOAD=1 and NCX_ELASTIC_KV=1 are incompatible";
+            return false;
+        }
+        int cache_tokens = kKvCacheTokensDefault;
+        if (const char* v = std::getenv("NCX_IDX_CACHE_TOKENS")) {
+            const std::string sv(v);
+            if (!ncx_parse_nonnegative_int(sv, cache_tokens)) {
+                err = "NCX_IDX_CACHE_TOKENS must be a non-negative integer";
+                return false;
+            }
+        }
+        if (max_ctx > 0 && cache_tokens > max_ctx) cache_tokens = max_ctx;
+        idx_cache_tokens = cache_tokens;
     }
     if (!off) {
         kv_stats_enabled = false;
@@ -3032,6 +3336,8 @@ bool Engine::build_mem_estimate(bool kv_is_elastic, bool pp_supported, MemEstima
     add_trunk((uint64_t)LAT * 2ull);  // ones768
 
     int ndsa = 0;
+    e.ngdp = 0;
+    e.moe_layers = (int)pack.moe_ids.size();
     for (int lid : pack.layer_ids) {
         const std::string p = "layers." + std::to_string(lid) + ".";
         if (opt(p + "attention_norm.weight")) {
@@ -3040,6 +3346,7 @@ bool Engine::build_mem_estimate(bool kv_is_elastic, bool pp_supported, MemEstima
             if (!up_f32(p + "attention_connection.writer.write_logit", 3)) return false;
             if (!up_f32(p + "attention_connection.writer.discount.retention_logit", 3)) return false;
             if (opt(p + "attention.w_gdp_in.weight")) {
+                ++e.ngdp;
                 const bool has_decay = opt(p + "attention.w_decay.weight") != nullptr;
                 const bool has_beta = opt(p + "attention.w_beta.weight") != nullptr;
                 if (has_decay != has_beta) {
@@ -3076,17 +3383,18 @@ bool Engine::build_mem_estimate(bool kv_is_elastic, bool pp_supported, MemEstima
                 if (!up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD)) return false;
                 if (!up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H)) return false;
                 const uint64_t idx_bpt = idx_key_row_bytes(idx_type);
+                const uint64_t idx_vram_tokens = idx_offload ? (uint64_t)idx_cache_tokens : (uint64_t)max_ctx;
                 if (kvoff.on) {
                     const uint64_t cache_kv_bytes = kv_offload_gpu_cache_bytes_for(1, kvoff.cache_tokens, kv_type);
                     if (cache_kv_bytes > 0) {
                         add_state_early(cache_kv_bytes / 2ull);  // recent ring cache K
                         add_state_early(cache_kv_bytes / 2ull);  // recent ring cache V
                     }
-                    add_state_early((uint64_t)max_ctx * idx_bpt);  // indexer keys stay fully in VRAM
+                    if (idx_vram_tokens > 0) add_state_early(idx_vram_tokens * idx_bpt);
                 } else if (!kv_is_elastic) {
                     add_state_early((uint64_t)max_ctx * (uint64_t)ATT_HD * 2ull);
                     add_state_early((uint64_t)max_ctx * (uint64_t)ATT_HD * 2ull);
-                    add_state_early((uint64_t)max_ctx * idx_bpt);
+                    if (idx_vram_tokens > 0) add_state_early(idx_vram_tokens * idx_bpt);
                 }
             }
         }
@@ -3116,49 +3424,13 @@ bool Engine::build_mem_estimate(bool kv_is_elastic, bool pp_supported, MemEstima
 
     const uint64_t T = (uint64_t)Tmax;
     // shared scratch arena (allocated before the row scratch; xs.a lives inside it)
-    const SharedScratchLayout ssl = shared_scratch_layout(Tmax, max_ctx, wy_sub(), e.wscratch_elems, Tmax > 8, !f16tc_possible(), pp_max);
+    const SharedScratchLayout ssl = shared_scratch_layout(Tmax, max_ctx, wy_sub(), e.wscratch_elems, Tmax > 8, !f16tc_possible(), pp_max,
+                                                          expert_scratch_a_needed());
     kv_work = kvoff.on ? choose_kv_work_layout(ssl.total, kv_work_rows_requested) : KvWorkLayout{};
     add_scratch(ssl.total);
-    // alloc_row_scratch(T)
-    add_scratch(T * emb_rb);
-    add_scratch(T * R * H * 4ull);
-    for (int i = 0; i < 8; ++i) add_scratch(T * H * 2ull);
-    add_scratch(T * IDIM * 2ull);
-    add_scratch(T * 12288ull * 2ull);
-    add_scratch(T * (uint64_t)GDP_FUSED * 2ull);
-    const uint64_t gdp_w[] = {(uint64_t)DQ, (uint64_t)DK, (uint64_t)DV, (uint64_t)DQ, (uint64_t)DK, (uint64_t)DV,
-                              (uint64_t)DG, (uint64_t)DD, (uint64_t)DB, (uint64_t)DG, (uint64_t)DG};
-    for (uint64_t w : gdp_w) add_scratch(T * w * 2ull);
-    add_scratch(T * ATT_HEADS * ATT_HD * 2ull);
-    add_scratch(T * ATT_HD * 2ull);
-    add_scratch(T * ATT_HD * 2ull);
-    if (kvoff.on && kv_type == NcKvType::Q8_0) {
-        const uint64_t qb = (uint64_t)(ATT_HD / 32) * 34ull;
-        add_scratch(T * qb);
-        add_scratch(T * qb);
-    }
-    add_scratch(T * ATT_HEADS * ATT_HD * 2ull);
-    add_scratch(T * H * 2ull);
-    add_scratch(T * IDX_HEADS * IDX_HD * 2ull);
-    add_scratch(T * IDX_HD * 2ull);
-    add_scratch(T * IDX_HD * 2ull);
-    add_scratch(T * IDX_HEADS * 2ull);
-    add_scratch(T * DSA_TOPK * 4ull);
-    const uint64_t split_slots = std::max<uint64_t>(T, 256ull);
-    add_scratch(split_slots * ATT_HEADS * ATT_HD * 4ull);
-    add_scratch(split_slots * ATT_HEADS * 2ull * 4ull);
-    add_scratch(T * NEXP * 4ull);
-    add_scratch(T * TOPK * 4ull);
-    add_scratch(T * TOPK * 4ull);
-    add_scratch(T * LAT * 2ull);
-    add_scratch(T * LAT * 2ull);
-    add_scratch(T * LAT * 2ull);
-    add_scratch(T * TOPK * IDIM * 4ull);  // xs.h (xs.a is in the shared scratch arena)
-    add_scratch(T * TOPK * LAT * 4ull);
-    add_scratch(T * TOPK * EXPERT_AQ_COLS);
-    add_scratch(T * TOPK * EXPERT_AS_COLS * 4ull);
-    add_scratch(T * H * 2ull);
-    add_scratch(T * TOPK * 4ull);
+    // alloc_row_scratch(T): one 256-byte-aligned arena; lifetimes overlaid by RowScratchLayout.
+    const RowScratchLayout rsl = row_scratch_layout(T, emb_rb, kvoff.on && kv_type == NcKvType::Q8_0, mixer_expert_overlay());
+    add_scratch(rsl.total);
 
     const uint64_t logit_rows = want_golden ? (uint64_t)std::min(Tmax, 8) : 1ull;
     add_scratch(logit_rows * (uint64_t)VOCAB * 4ull);
@@ -3193,6 +3465,33 @@ bool Engine::build_mem_estimate(bool kv_is_elastic, bool pp_supported, MemEstima
         add_scratch((uint64_t)kKvQueryGroup * (uint64_t)DSA_TOPK * 4ull);
     }
 
+    e.ndsa = ndsa;
+    e.emb_rb = emb_rb;
+    e.ssl = ssl;
+    e.use_pp = use_pp;
+    e.logit_rows = logit_rows;
+    {
+        auto add = [](std::vector<std::pair<std::string, uint64_t>>& v, const std::string& n, uint64_t b) {
+            if (b) v.emplace_back(n, b);
+        };
+        add(e.state_detail, "gdp_conv_ssm_state", (uint64_t)e.ngdp * ((uint64_t)DQ * 3 * 2 + (uint64_t)DK * 3 * 2 + (uint64_t)DV * 3 * 2 + (uint64_t)GDP_HEADS * GDP_V * GDP_QK * 4));
+        e.idx_host = idx_offload ? idx_offload_host_bytes_for(ndsa, max_ctx, idx_type) : 0;
+        if (kvoff.on) {
+            add(e.state_detail, "idx_key_cache", idx_offload ? idx_offload_vram_bytes_for(ndsa, idx_cache_tokens, idx_type)
+                                                            : (uint64_t)ndsa * (uint64_t)max_ctx * idx_key_row_bytes(idx_type));
+            add(e.state_detail, "kv_ring_cache", kv_offload_gpu_cache_bytes_for(ndsa, kvoff.cache_tokens, kv_type));
+            if (!kv_work.in_arena) add(e.state_detail, "kv_work_dedicated", kv_work.bytes);
+            add(e.state_detail, "kv_stats", kv_offload_gpu_stats_bytes());
+        } else if (!kv_is_elastic) {
+            add(e.state_detail, "kv_plain_cache", (uint64_t)ndsa * (uint64_t)max_ctx * ((uint64_t)ATT_HD * 2 * 2));
+            add(e.state_detail, "idx_key_cache", idx_offload ? idx_offload_vram_bytes_for(ndsa, idx_cache_tokens, idx_type)
+                                                            : (uint64_t)ndsa * (uint64_t)max_ctx * idx_key_row_bytes(idx_type));
+        }
+        if (kv_is_elastic) add(e.state_detail, "elastic_kv_init", e.elastic_kv_init);
+
+        e.rsl = rsl;
+        e.row_total = rsl.total;
+    }
     e.total_experts = pack.experts.size();
     e.n4 = pack.sec_len[4];
     uint32_t max_slab = 0;
@@ -3208,7 +3507,8 @@ bool Engine::build_mem_estimate(bool kv_is_elastic, bool pp_supported, MemEstima
     e.host_inputs = host_budget_inputs();
     e.expert_bank_bytes = all_expert_bytes();
     e.staging_ring_request = (uint64_t)Tier::NSTAGE * max_slab;
-    e.pinned_base_host = e.host_inputs.pinned_fixed + (kvoff.on ? kv_offload_host_pinned_bytes_for(ndsa, max_ctx, Tmax, kv_work.rows, kv_type) : 0);
+    e.pinned_base_host = e.host_inputs.pinned_fixed + (kvoff.on ? kv_offload_host_pinned_bytes_for(ndsa, max_ctx, Tmax, kv_work.rows, kv_type) : 0) +
+                         (idx_offload ? idx_offload_host_bytes_for(ndsa, max_ctx, idx_type) : 0);
     e.pinned_base_pt = pinned_page_table_bytes(e.pinned_base_host);
     e.cpu_side = (uint64_t)std::min(Tmax, 8) * (uint64_t)TOPK * ((uint64_t)LAT * 4ull + 4ull);
     if (kv_is_elastic) {
@@ -3221,6 +3521,153 @@ bool Engine::build_mem_estimate(bool kv_is_elastic, bool pp_supported, MemEstima
     return true;
 }
 
+std::string Engine::plan_detail_json(const MemEstimate& e) const {
+    const char* itn = idx_type == NcKvType::Q8_0 ? "q8_0" : "bf16";
+    const char* ktn = kv_type == NcKvType::Q8_0 ? "q8_0" : "bf16";
+    const uint64_t T = (uint64_t)Tmax;
+    const bool kv_q8 = kvoff.on && kv_type == NcKvType::Q8_0;
+    const RowScratchLayout& r = e.rsl;
+    auto mib = [](uint64_t b) { return (double)b / 1048576.0; };
+    std::ostringstream o;
+    o << std::fixed << std::setprecision(3);
+    o << ",\"detail\":{";
+    o << "\"tmax\":" << Tmax << ",\"pp_max\":" << pp_max << ",\"max_ctx\":" << max_ctx
+      << ",\"ndsa\":" << e.ndsa << ",\"ngdp\":" << e.ngdp << ",\"moe_layers\":" << e.moe_layers
+      << ",\"idx_type\":\"" << itn << "\",\"kv_type\":\"" << ktn << "\""
+      << ",\"kv_offload\":" << (kvoff.on ? "true" : "false")
+      << ",\"kv_cache_tokens\":" << (kvoff.on ? kvoff.cache_tokens : 0)
+      << ",\"idx_offload\":" << (idx_offload ? "true" : "false")
+      << ",\"idx_cache_tokens\":" << (idx_offload ? idx_cache_tokens : 0)
+      << ",\"idx_host_bytes\":" << e.idx_host
+      << ",\"idx_host_mib\":" << mib(e.idx_host)
+      << ",\"idx_row_bytes\":" << idx_key_row_bytes(idx_type)
+      << ",\"kv_row_bytes\":" << nc_kv_row_bytes(ATT_HD, kv_type)
+      << ",\"expert_overlay\":" << (r.expert_overlay ? "true" : "false")
+      << ",\"xs_a_resident\":" << (e.ssl.xs_a_included ? "true" : "false");
+    const KvWorkLayout kw = kvoff.on ? kv_work : KvWorkLayout{};
+    const SharedScratchLayout& ssl = e.ssl;
+    o << ",\"shared_scratch\":{\"total_bytes\":" << ssl.total << ",\"total_mib\":" << mib(ssl.total) << ","
+      << "\"xs_a\":{\"included\":" << (ssl.xs_a_included ? "true" : "false") << ",\"logical_bytes\":" << ssl.xs_a
+      << ",\"mib\":" << mib(ssl.xs_a) << ",\"offset\":0},"
+      << "\"gdp_wy\":{\"bytes\":" << ssl.gdp_wy << ",\"mib\":" << mib(ssl.gdp_wy) << ",\"offset\":0},"
+      << "\"idx_scores\":{\"bytes\":" << ssl.idx_scores << ",\"mib\":" << mib(ssl.idx_scores) << ",\"offset\":0,"
+      << "\"rows\":" << shared_idx_score_rows(Tmax, pp_max) << "},"
+      << "\"wscratch\":{\"bytes\":" << ssl.wscratch << ",\"mib\":" << mib(ssl.wscratch) << ",\"offset\":" << ssl.wscratch_off << "},"
+      << "\"idx_topk_scratch\":{\"bytes\":" << ssl.idx_topk << ",\"mib\":" << mib(ssl.idx_topk) << ",\"offset\":" << ssl.idx_topk_off << "},"
+      << "\"kv_work\":{\"rows\":" << kw.rows << ",\"bytes\":" << kw.bytes << ",\"mib\":" << mib(kw.bytes)
+      << ",\"in_arena\":" << (kw.in_arena ? "true" : "false") << ",\"offset\":" << kw.offset
+      << ",\"slot0_k\":" << (uint64_t)kw.rows * ATT_HD * 2ull
+      << ",\"slot0_v\":" << (uint64_t)kw.rows * ATT_HD * 2ull
+      << ",\"slot0_uniq\":" << (uint64_t)kw.rows * 4ull
+      << ",\"slot0_local\":" << (uint64_t)kKvQueryGroup * DSA_TOPK * 4ull
+      << ",\"slot1_k\":" << (uint64_t)kw.rows * ATT_HD * 2ull
+      << ",\"slot1_v\":" << (uint64_t)kw.rows * ATT_HD * 2ull
+      << ",\"slot1_uniq\":" << (uint64_t)kw.rows * 4ull
+      << ",\"slot1_local\":" << (uint64_t)kKvQueryGroup * DSA_TOPK * 4ull << "}}";
+
+    o << ",\"row_scratch\":{\"total_bytes\":" << r.total << ",\"total_mib\":" << mib(r.total)
+      << ",\"union_bytes\":" << r.union_bytes << ",\"union_mib\":" << mib(r.union_bytes)
+      << ",\"buffers\":[";
+    bool first = true;
+    auto emit = [&](const char* name, uint64_t off, uint64_t bytes, const char* alias) {
+        if (!first) o << ",";
+        first = false;
+        o << "{\"name\":\"" << name << "\",\"offset\":" << off << ",\"bytes\":" << bytes << ",\"mib\":" << mib(bytes);
+        if (alias && alias[0]) o << ",\"alias\":\"" << alias << "\"";
+        o << "}";
+    };
+    const char* ualias = r.expert_overlay ? "xs_h" : "mixer_union";
+    const uint64_t row_h = T * (uint64_t)H * 2ull;
+    const uint64_t row_lat = T * (uint64_t)LAT * 2ull;
+    emit("d_emb_raw", r.emb_raw, T * e.emb_rb, ualias);
+    emit("d_streams", r.streams, T * (uint64_t)R * H * 4ull, "");
+    emit("d_emb", r.emb, row_h, ualias);
+    emit("d_normed", r.normed, row_h, "d_mixer/d_ffn_in/d_ffn_out");
+    emit("d_shortcut", r.shortcut, row_h, ualias);
+    emit("d_mixer", r.mixer, row_h, "d_normed");
+    emit("d_ffn_in", r.ffn_in, row_h, "d_normed");
+    emit("d_ffn_out", r.ffn_out, row_h, "d_normed");
+    emit("d_shared_out", r.shared_out, row_h, "");
+    emit("d_routed_out", r.routed_out, row_h, "");
+    emit("d_shared_inter", r.shared_inter, T * (uint64_t)IDIM * 2ull, "d_dense_inter");
+    emit("d_dense_inter", r.dense_inter, T * 12288ull * 2ull, "mixer_union");
+    emit("d_gdp_fused", r.gdp_fused, T * (uint64_t)GDP_FUSED * 2ull, ualias);
+    emit("d_gdp_q", r.gdp_q, T * (uint64_t)DQ * 2ull, ualias);
+    emit("d_gdp_k", r.gdp_k, T * (uint64_t)DK * 2ull, ualias);
+    emit("d_gdp_v", r.gdp_v, T * (uint64_t)DV * 2ull, ualias);
+    emit("d_gdp_qc", r.gdp_qc, T * (uint64_t)DQ * 2ull, "d_gdp_fused");
+    emit("d_gdp_kc", r.gdp_kc, T * (uint64_t)DK * 2ull, "d_gdp_fused");
+    emit("d_gdp_vc", r.gdp_vc, T * (uint64_t)DV * 2ull, "d_gdp_fused");
+    emit("d_gdp_gate", r.gdp_gate, T * (uint64_t)DG * 2ull, ualias);
+    emit("d_gdp_decay", r.gdp_decay, T * (uint64_t)DD * 2ull, ualias);
+    emit("d_gdp_beta", r.gdp_beta, T * (uint64_t)DB * 2ull, ualias);
+    emit("d_gdp_o", r.gdp_o, T * (uint64_t)DG * 2ull, ualias);
+    emit("d_gdp_onorm", r.gdp_onorm, T * (uint64_t)DG * 2ull, ualias);
+    emit("d_dsa_q", r.dsa_q, T * (uint64_t)ATT_HEADS * ATT_HD * 2ull, ualias);
+    emit("d_dsa_k", r.dsa_k, T * (uint64_t)ATT_HD * 2ull, ualias);
+    emit("d_dsa_v", r.dsa_v, T * (uint64_t)ATT_HD * 2ull, ualias);
+    if (kv_q8) {
+        const uint64_t qb = (uint64_t)(ATT_HD / 32) * 34ull;
+        emit("d_kq", r.kq, T * qb, ualias);
+        emit("d_vq", r.vq, T * qb, ualias);
+    }
+    emit("d_dsa_o", r.dsa_o, T * (uint64_t)ATT_HEADS * ATT_HD * 2ull, ualias);
+    emit("d_idx_qin", r.idx_qin, T * (uint64_t)H * 2ull, ualias);
+    emit("d_idx_q", r.idx_q, T * (uint64_t)IDX_HEADS * IDX_HD * 2ull, ualias);
+    emit("d_idx_k", r.idx_k, T * (uint64_t)IDX_HD * 2ull, ualias);
+    emit("d_idx_kn", r.idx_kn, T * (uint64_t)IDX_HD * 2ull, ualias);
+    emit("d_idx_w", r.idx_w, T * (uint64_t)IDX_HEADS * 2ull, ualias);
+    emit("d_idx_topk", r.idx_topk, T * (uint64_t)DSA_TOPK * 4ull, ualias);
+    const uint64_t split_slots = std::max<uint64_t>(T, 256ull);
+    emit("d_split_o", r.split_o, split_slots * (uint64_t)ATT_HEADS * ATT_HD * 4ull, ualias);
+    emit("d_split_ml", r.split_ml, split_slots * (uint64_t)ATT_HEADS * 2ull * 4ull, ualias);
+    emit("d_router", r.router, T * (uint64_t)NEXP * 4ull, ualias);
+    emit("d_topk_ids", r.topk_ids, T * (uint64_t)TOPK * 4ull, "");
+    emit("d_topk_wts", r.topk_wts, T * (uint64_t)TOPK * 4ull, "");
+    emit("d_latent", r.latent, row_lat, "");
+    emit("d_zroute", r.zroute, row_lat, "");
+    emit("d_znorm", r.znorm, row_lat, "");
+    emit("xs_h", r.xs_h, T * (uint64_t)TOPK * IDIM * 4ull, r.expert_overlay ? "hosts mixer_union" : "");
+    emit("xs_y", r.xs_y, T * (uint64_t)TOPK * LAT * 4ull, "");
+    emit("xs_aq", r.xs_aq, T * (uint64_t)TOPK * EXPERT_AQ_COLS, "");
+    emit("xs_as", r.xs_as, T * (uint64_t)TOPK * EXPERT_AS_COLS * 4ull, "");
+    emit("d_final_h", r.final_h, row_h, "");
+    emit("d_pairs", r.pairs, T * (uint64_t)TOPK * 4ull, "");
+    o << "]}";
+    o << ",\"other_scratch\":[";
+    first = true;
+    auto emit2 = [&](const char* name, uint64_t bytes) {
+        if (!first) o << ",";
+        first = false;
+        o << "{\"name\":\"" << name << "\",\"bytes\":" << bytes << ",\"mib\":" << mib(bytes) << "}";
+    };
+    emit2("d_amax_id+val+e8p", 64ull * 4ull * 2 + 2048ull);
+    emit2("d_logits", e.logit_rows * (uint64_t)VOCAB * 4ull);
+    if (want_tkbench) emit2("d_tkflush", 512ull << 20);
+    emit2("d_xh", 8ull * 12288ull * 4ull);
+    if (e.use_pp) {
+        const uint64_t n = T * 12288ull;
+        emit2("pp_trunk_ah", n);
+        emit2("pp_trunk_al", n);
+        emit2("pp_trunk_xs", n / 128ull * 4ull);
+    }
+    emit2("d_tab", (uint64_t)NEXP * sizeof(ncx::ExpDesc));
+    if (qcheck) emit2("qcheck_shadow", (uint64_t)e.ndsa * ((uint64_t)max_ctx * (2ull * nc_kv_row_bytes(ATT_HD, NcKvType::Q8_0) + idx_key_row_bytes(NcKvType::Q8_0))) +
+                                          (uint64_t)Tmax * DSA_TOPK * 4ull + (uint64_t)Tmax * ATT_HEADS * ATT_HD * 2ull +
+                                          (uint64_t)e.ndsa * 9ull * 8ull + (uint64_t)e.ndsa * 2ull * 8ull + 2ull * kKvWorkRowsQc * ATT_HD * 2ull +
+                                          (uint64_t)kKvWorkRowsQc * 4ull + (uint64_t)kKvQueryGroup * DSA_TOPK * 4ull);
+    o << "],\"state_items\":[";
+    first = true;
+    for (const auto& it : e.state_detail) {
+        if (!first) o << ",";
+        first = false;
+        o << "{\"name\":\"" << it.first << "\",\"bytes\":" << it.second << ",\"mib\":" << mib(it.second) << "}";
+    }
+    o << "],\"summary\":{\"scratch_bytes\":" << e.scratch << ",\"state_bytes\":" << e.state
+      << ",\"trunk_bytes\":" << e.trunk << ",\"pinned_base_host\":" << e.pinned_base_host
+      << ",\"pinned_base_pt\":" << e.pinned_base_pt << "}}";
+    return o.str();
+}
 Engine::Plan Engine::make_plan(uint64_t budget_total_bytes, uint64_t used_now_bytes, bool actual) {
     Plan p;
     p.actual = actual;
@@ -3236,14 +3683,18 @@ Engine::Plan Engine::make_plan(uint64_t budget_total_bytes, uint64_t used_now_by
     pp_supported = actual ? (arch.sm >= 75) : true;
 #endif
     MemEstimate e;
+    const bool detail_on = std::getenv("NCX_PLAN_DETAIL") != nullptr;
     if (!build_mem_estimate(kv_is_elastic, pp_supported, e)) {
         p.ok = false;
         p.error = e.error.empty() ? "memory estimate failed" : e.error;
+        if (detail_on) p.detail_json = plan_detail_json(e);
         return p;
     }
+    if (detail_on) p.detail_json = plan_detail_json(e);
     p.trunk = (double)e.trunk / kGiB;
     p.state = (double)e.state / kGiB;
     p.scratch = (double)e.scratch / kGiB;
+    p.max_slab = e.max_slab;
     const uint64_t gran = plan_alloc_granule_bytes();
     const uint64_t pre_fp = alloc_footprint_bytes(e.pre_allocs, gran);
     const uint64_t pinned_base_pt = e.pinned_base_pt;
@@ -3630,16 +4081,24 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                         d.kc = dalloc<uint8_t>(cache_b, &bytes_state);
                         d.vc = dalloc<uint8_t>(cache_b, &bytes_state);
                     }
-                    d.ikc = kv_alloc(idx_elems, (int)(idx_bpt / 2), &bytes_state);
+                    if (!idx_offload) d.ikc = kv_alloc(idx_elems, (int)(idx_bpt / 2), &bytes_state);
                 } else if (kv_elastic) {
                     d.kc = (bf16*)kv_arena.add((size_t)ATT_HD * 2);
                     d.vc = (bf16*)kv_arena.add((size_t)ATT_HD * 2);
-                    d.ikc = (bf16*)kv_arena.add(idx_bpt);
-                    if (!d.kc || !d.vc || !d.ikc) { std::fprintf(stderr, "elastic KV: address reservation failed\n"); return false; }
+                    if (!idx_offload) d.ikc = (bf16*)kv_arena.add(idx_bpt);
+                    if (!d.kc || !d.vc || (!idx_offload && !d.ikc)) { std::fprintf(stderr, "elastic KV: address reservation failed\n"); return false; }
                 } else {
                 d.kc = kv_alloc((size_t)max_ctx * ATT_HD, ATT_HD, &bytes_state);
                 d.vc = kv_alloc((size_t)max_ctx * ATT_HD, ATT_HD, &bytes_state);
-                d.ikc = kv_alloc(idx_elems, (int)(idx_bpt / 2), &bytes_state);
+                if (!idx_offload) d.ikc = kv_alloc(idx_elems, (int)(idx_bpt / 2), &bytes_state);
+                }
+                if (idx_offload) {
+                    const size_t idx_hist_b = (size_t)max_ctx * idx_bpt;
+                    CK(cudaHostAlloc((void**)&d.h_ik, idx_hist_b, cudaHostAllocMapped));
+                    host_lock_region(d.h_ik, idx_hist_b, "indexer key offload history");
+                    CK(cudaHostGetDevicePointer((void**)&d.d_hik, d.h_ik, 0));
+                    if (idx_cache_tokens > 0) d.ikc = dalloc<uint8_t>((size_t)idx_cache_tokens * idx_bpt, &bytes_state);
+                    else d.ikc = nullptr;
                 }
             }
         }
@@ -3697,7 +4156,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
 
     // ---------------- scratch ----------------
     wscratch_elems = std::max<size_t>(wscratch_elems, 1);
-    const SharedScratchLayout ssl = shared_scratch_layout(Tmax, max_ctx, wy_sub(), (uint64_t)wscratch_elems, Tmax > 8, !f16tc_possible(), pp_max);
+    const SharedScratchLayout ssl = shared_scratch_layout(Tmax, max_ctx, wy_sub(), (uint64_t)wscratch_elems, Tmax > 8, !f16tc_possible(), pp_max,
+                                                          expert_scratch_a_needed());
     const KvWorkLayout kwl = kvoff.on ? choose_kv_work_layout(ssl.total, kv_work_rows_requested) : KvWorkLayout{};
     if (kvoff.on && (kwl.rows != kv_work.rows || kwl.in_arena != kv_work.in_arena || kwl.bytes != kv_work.bytes)) {
         std::fprintf(stderr, "[ncx] KV work layout planner/runtime mismatch (plan %d rows %llu B, runtime %d rows %llu B)\n",
@@ -3836,66 +4296,81 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                      hist_b / 1073741824.0, stage_b / 1048576.0, map_b / 1048576.0,
                      ram_budget_gib, expert_budget_gib, std::max(park_mib, 0));
     }
+    if (idx_offload) {
+        const int ndsa = count_dsa_layers();
+        const uint64_t ring_b = idx_offload_vram_bytes_for(ndsa, idx_cache_tokens, idx_type);
+        const uint64_t hist_b = idx_offload_host_bytes_for(ndsa, max_ctx, idx_type);
+        std::fprintf(stderr,
+                     "[ncx] indexer key offload: %d DSA layers, BF16 ring %d tok/layer (%.2f MiB), host history %.2f GiB pinned mapped\n",
+                     ndsa, idx_cache_tokens, ring_b / 1048576.0, hist_b / 1073741824.0);
+    }
     return true;
 }
 
 void Engine::alloc_row_scratch(size_t T) {
-    d_emb_raw = dalloc<uint8_t>(T * emb_row_bytes);
-    d_streams = dalloc<float>(T * R * H);
-    d_emb = dalloc<bf16>(T * H);
-    d_normed = dalloc<bf16>(T * H);
-    d_shortcut = dalloc<bf16>(T * H);
-    d_mixer = dalloc<bf16>(T * H);
-    d_ffn_in = dalloc<bf16>(T * H);
-    d_ffn_out = dalloc<bf16>(T * H);
-    d_shared_out = dalloc<bf16>(T * H);
-    d_routed_out = dalloc<bf16>(T * H);
-    d_shared_inter = dalloc<bf16>(T * IDIM);
-    d_dense_inter = dalloc<bf16>(T * 12288);
-    d_gdp_fused = dalloc<bf16>(T * GDP_FUSED);
-    d_gdp_q = dalloc<bf16>(T * DQ);
-    d_gdp_k = dalloc<bf16>(T * DK);
-    d_gdp_v = dalloc<bf16>(T * DV);
-    d_gdp_qc = dalloc<bf16>(T * DQ);
-    d_gdp_kc = dalloc<bf16>(T * DK);
-    d_gdp_vc = dalloc<bf16>(T * DV);
-    d_gdp_gate = dalloc<bf16>(T * DG);
-    d_gdp_decay = dalloc<bf16>(T * DD);
-    d_gdp_beta = dalloc<bf16>(T * DB);
-    d_gdp_o = dalloc<bf16>(T * DG);
-    d_gdp_onorm = dalloc<bf16>(T * DG);
-    d_dsa_q = dalloc<bf16>(T * ATT_HEADS * ATT_HD);
-    d_dsa_k = dalloc<bf16>(T * ATT_HD);
-    d_dsa_v = dalloc<bf16>(T * ATT_HD);
-    if (kvoff.on && kv_type == NcKvType::Q8_0) {
-        const size_t qb = (size_t)nc_kv_row_bytes(ATT_HD, NcKvType::Q8_0);
-        d_kq = dalloc<uint8_t>(T * qb);
-        d_vq = dalloc<uint8_t>(T * qb);
+    const bool kv_q8 = kvoff.on && kv_type == NcKvType::Q8_0;
+    const RowScratchLayout L = row_scratch_layout((uint64_t)T, (uint64_t)emb_row_bytes, kv_q8, mixer_expert_overlay());
+    uint8_t* base = dalloc<uint8_t>((size_t)L.total);
+    auto P = [&](uint64_t off) -> void* { return dmode == 1 ? nullptr : base + off; };
+    auto PB = [&](uint64_t off) -> bf16* { return reinterpret_cast<bf16*>(P(off)); };
+    auto PF = [&](uint64_t off) -> float* { return reinterpret_cast<float*>(P(off)); };
+    auto PI = [&](uint64_t off) -> int32_t* { return reinterpret_cast<int32_t*>(P(off)); };
+    d_emb_raw = reinterpret_cast<uint8_t*>(P(L.emb_raw));
+    d_streams = PF(L.streams);
+    d_emb = PB(L.emb);
+    d_normed = PB(L.normed);
+    d_shortcut = PB(L.shortcut);
+    d_mixer = PB(L.mixer);
+    d_ffn_in = PB(L.ffn_in);
+    d_ffn_out = PB(L.ffn_out);
+    d_shared_out = PB(L.shared_out);
+    d_routed_out = PB(L.routed_out);
+    d_shared_inter = PB(L.shared_inter);
+    d_dense_inter = PB(L.dense_inter);
+    d_gdp_fused = PB(L.gdp_fused);
+    d_gdp_q = PB(L.gdp_q);
+    d_gdp_k = PB(L.gdp_k);
+    d_gdp_v = PB(L.gdp_v);
+    d_gdp_qc = PB(L.gdp_qc);
+    d_gdp_kc = PB(L.gdp_kc);
+    d_gdp_vc = PB(L.gdp_vc);
+    d_gdp_gate = PB(L.gdp_gate);
+    d_gdp_decay = PB(L.gdp_decay);
+    d_gdp_beta = PB(L.gdp_beta);
+    d_gdp_o = PB(L.gdp_o);
+    d_gdp_onorm = PB(L.gdp_onorm);
+    d_dsa_q = PB(L.dsa_q);
+    d_dsa_k = PB(L.dsa_k);
+    d_dsa_v = PB(L.dsa_v);
+    d_kq = kv_q8 ? reinterpret_cast<uint8_t*>(P(L.kq)) : nullptr;
+    d_vq = kv_q8 ? reinterpret_cast<uint8_t*>(P(L.vq)) : nullptr;
+    d_dsa_o = PB(L.dsa_o);
+    d_idx_qin = PB(L.idx_qin);
+    d_idx_q = PB(L.idx_q);
+    d_idx_k = PB(L.idx_k);
+    d_idx_kn = PB(L.idx_kn);
+    d_idx_w = PB(L.idx_w);
+    d_idx_topk = PI(L.idx_topk);
+    d_split_o = PF(L.split_o);
+    d_split_ml = PF(L.split_ml);
+    d_router = PF(L.router);
+    d_topk_ids = PI(L.topk_ids);
+    d_topk_wts = PF(L.topk_wts);
+    d_latent = PB(L.latent);
+    d_zroute = PB(L.zroute);
+    d_znorm = PB(L.znorm);
+    xs.h = PF(L.xs_h);
+    if (expert_scratch_a_needed()) {
+        if (dmode == 0 && d_shared_scratch != nullptr) xs.a = reinterpret_cast<float*>(d_shared_scratch);
+        else xs.a = dalloc<float>(T * TOPK * IDIM);
+    } else {
+        xs.a = nullptr;
     }
-    d_dsa_o = dalloc<bf16>(T * ATT_HEADS * ATT_HD);
-    d_idx_qin = dalloc<bf16>(T * H);
-    d_idx_q = dalloc<bf16>(T * IDX_HEADS * IDX_HD);
-    d_idx_k = dalloc<bf16>(T * IDX_HD);
-    d_idx_kn = dalloc<bf16>(T * IDX_HD);
-    d_idx_w = dalloc<bf16>(T * IDX_HEADS);
-    d_idx_topk = dalloc<int32_t>(T * DSA_TOPK);
-    const size_t split_slots = std::max<size_t>(T, 256);
-    d_split_o = dalloc<float>(split_slots * ATT_HEADS * ATT_HD);
-    d_split_ml = dalloc<float>(split_slots * ATT_HEADS * 2);
-    d_router = dalloc<float>(T * NEXP);
-    d_topk_ids = dalloc<int32_t>(T * TOPK);
-    d_topk_wts = dalloc<float>(T * TOPK);
-    d_latent = dalloc<bf16>(T * LAT);
-    d_zroute = dalloc<bf16>(T * LAT);
-    d_znorm = dalloc<bf16>(T * LAT);
-    xs.h = dalloc<float>(T * TOPK * IDIM);
-    if (dmode == 0 && d_shared_scratch != nullptr) xs.a = reinterpret_cast<float*>(d_shared_scratch);
-    else xs.a = dalloc<float>(T * TOPK * IDIM);
-    xs.y = dalloc<float>(T * TOPK * LAT);
-    xs.aq = dalloc<int8_t>((size_t)T * TOPK * EXPERT_AQ_COLS);
-    xs.as = dalloc<float>((size_t)T * TOPK * EXPERT_AS_COLS);
-    d_final_h = dalloc<bf16>(T * H);
-    d_pairs = dalloc<int>(T * TOPK);
+    xs.y = PF(L.xs_y);
+    xs.aq = reinterpret_cast<int8_t*>(P(L.xs_aq));
+    xs.as = PF(L.xs_as);
+    d_final_h = PB(L.final_h);
+    d_pairs = reinterpret_cast<int*>(P(L.pairs));
 }
 
 // Rebuild the device-side early expert tables after the pool layout changes (shrink/restore for elastic KV).
@@ -4727,7 +5202,10 @@ void Engine::super_restore_gdp() {
     // The partial batch refreshed the recent ring caches (and host history rows) beyond pos0; invalidating the
     // ring window makes the next forward read the untouched host history/current chunk instead of stale slots.
     for (Layer& l : L)
-        if (l.mixer == 2) l.dsa.cache_low = l.dsa.cache_high = 0;
+        if (l.mixer == 2) {
+            l.dsa.cache_low = l.dsa.cache_high = 0;
+            l.dsa.idx_cache_low = l.dsa.idx_cache_high = 0;
+        }
 }
 
 void Engine::super_free() {
@@ -6196,6 +6674,13 @@ void Engine::reset() {
         CK(cudaMemsetAsync(d_qc_metrics, 0, (size_t)qc_kv_k.size() * 9 * sizeof(double), st));
         CK(cudaMemsetAsync(d_qc_topk_stats, 0, (size_t)qc_kv_k.size() * 2 * sizeof(unsigned long long), st));
     }
+    if (idx_offload) {
+        for (auto& l : L)
+            if (l.mixer == 2) {
+                l.dsa.idx_cache_low = 0;
+                l.dsa.idx_cache_high = 0;
+            }
+    }
     if (kvoff.on) {
         if (stkv != nullptr) CK(cudaStreamSynchronize(stkv));
         for (auto& l : L) {
@@ -6300,16 +6785,22 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
     }
 #endif
     prof_begin_span(PT_GDP_CONV, 0);
-    nc_gdp_conv1d_silu_qkv(pq, d_gdp_qc, g.q_conv, g.conv_w, DQ, pk, d_gdp_kc, g.k_conv, g.conv_w + (size_t)DQ * 4, DK, pv, d_gdp_vc,
+    // qc/kc/vc alias the consumed fused projection for T > 1. A T == 1 call does not run the split kernel
+    // (pq/pk/pv point into the fused rows), so its conv outputs use the otherwise idle d_gdp_q/k/v buffers.
+    bf16* qc = d_gdp_qc;
+    bf16* kc = d_gdp_kc;
+    bf16* vc = d_gdp_vc;
+    if (T == 1) { qc = d_gdp_q; kc = d_gdp_k; vc = d_gdp_v; }
+    nc_gdp_conv1d_silu_qkv(pq, qc, g.q_conv, g.conv_w, DQ, pk, kc, g.k_conv, g.conv_w + (size_t)DQ * 4, DK, pv, vc,
                            g.v_conv, g.conv_w + (size_t)(DQ + DK) * 4, DV, T, st);
     err_mark("g_conv");
     prof_end_span(PT_GDP_CONV, 0);
     prof_begin_span(PT_GDP_REC, 0);
     static const bool no_wy = std::getenv("NCX_NO_WY") != nullptr;
     const bool use_wy = (T >= 32) && !no_wy && acfg.gdp_wy;
-    if (!use_wy || !nc_gdp_wy_prefill(cb, d_gdp_wy, gdp_wy_bytes, d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, g.ssm,
+    if (!use_wy || !nc_gdp_wy_prefill(cb, d_gdp_wy, gdp_wy_bytes, qc, kc, vc, pd, pb, g.A_log, g.dt_bias, g.ssm,
                                       d_gdp_o, T, GDP_HEADS, -1e30f, st, false, false)) {
-        nc_gdp_recurrence(d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, g.ssm, d_gdp_o, T, GDP_HEADS, GDP_QK, GDP_V, GDP_HH,
+        nc_gdp_recurrence(qc, kc, vc, pd, pb, g.A_log, g.dt_bias, g.ssm, d_gdp_o, T, GDP_HEADS, GDP_QK, GDP_V, GDP_HH,
                           -1e30f, st, false, false);
     }
     err_mark("g_rec");
@@ -6452,11 +6943,48 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     prof_end_span(PT_DSA_PROJ, 0);
     const int32_t* sparse = nullptr;
     const int32_t* sparse_q8 = nullptr;
+    const bool idx_off = idx_offload;
+    const int idx_C = idx_off ? idx_cache_tokens : 0;
+    const size_t idx_upto = (size_t)p0 + (size_t)T;
+    const bool idx_contiguous = idx_off && (d.idx_cache_high == (size_t)p0);
+    const int idx_old_low = idx_contiguous ? (int)d.idx_cache_low : 0;
+    const int idx_old_high = idx_contiguous ? (int)d.idx_cache_high : 0;
+    NcDsaIdxSource idx_src;
+    if (idx_off) {
+        idx_src.cur = d_idx_kn;
+        idx_src.host = d.d_hik;
+        idx_src.ring = d.ikc;
+        idx_src.cur_pos_start = p0;
+        idx_src.cur_tokens = T;
+        idx_src.cache_c = idx_C;
+        idx_src.cache_low = idx_old_low;
+        idx_src.cache_high = idx_old_high;
+    }
+    auto idx_offload_tail = [&]() {
+        if (!idx_off) return;
+        const size_t rb = (size_t)idx_key_row_bytes(idx_type);
+        if (T > 0) CK(cudaMemcpyAsync(d.h_ik + (size_t)p0 * rb, d_idx_kn, (size_t)T * rb, cudaMemcpyDeviceToHost, st));
+        if (idx_C > 0) nc_idx_k_ring_append(d_idx_kn, d.ikc, p0, T, IDX_HD, idx_C, st);
+        if (idx_C <= 0) {
+            d.idx_cache_low = d.idx_cache_high = 0;
+        } else {
+            size_t new_low;
+            if (idx_contiguous) {
+                const size_t cand = idx_upto > (size_t)idx_C ? idx_upto - (size_t)idx_C : 0;
+                new_low = std::max(d.idx_cache_low, cand);
+            } else {
+                new_low = (T >= idx_C) ? (idx_upto - (size_t)idx_C) : (size_t)p0;
+            }
+            if (new_low > idx_upto) new_low = idx_upto;
+            d.idx_cache_low = new_low;
+            d.idx_cache_high = idx_upto;
+        }
+    };
     if (!kvoff.on) {
         prof_begin_span(PT_DSA_PREP, 0);
         nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, NcKvType::BF16);
         nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
-        nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st, idx_type);
+        if (!idx_off) nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st, idx_type);
         prof_end_span(PT_DSA_PREP, 0);
         if (qcheck) {
             const int qc_id = d.dsa_idx;
@@ -6473,7 +7001,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
                 const int tc = std::min(IDX_TILE, T - t0);
                 nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
                                     d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
-                                    nc_device_sm_version(0) >= 80, false, idx_type);  // sm_80+ tensor-core scoring + deterministic ordered top-k
+                                    nc_device_sm_version(0) >= 80, false, idx_type, idx_off ? &idx_src : nullptr);  // sm_80+ tensor-core scoring + deterministic ordered top-k
             }
             dump_topk_rows(d.dsa_idx, p0, T);
             sparse = d_idx_topk;
@@ -6489,6 +7017,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
                 k_qc_topk_overlap<<<T, 256, 0, st>>>(d_idx_topk, d_qc_topk, T, DSA_TOPK, d_qc_topk_stats + (size_t)qc_id * 2);
             }
         }
+        idx_offload_tail();
         prof_begin_span(PT_MQA_ATTENTION, 0);
         nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
                          NcKvType::BF16, nc_device_sm_version(0) >= 80);  // tiled cp.async+mma MQA prefill is sm_80+ only
@@ -6527,7 +7056,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
         unsigned long long* gather_stats = kv_diag ? d_kv_stats : nullptr;
         prof_begin_span(PT_DSA_PREP, 0);
         nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
-        nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st, idx_type);
+        if (!idx_off) nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st, idx_type);
         prof_end_span(PT_DSA_PREP, 0);
         if (p0 + T > DSA_TOPK) {
             prof_begin_span(PT_DSA_PROJ, 0);
@@ -6539,11 +7068,12 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
                 const int tc = std::min(IDX_TILE, T - t0);
                 nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
                                     d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
-                                    nc_device_sm_version(0) >= 80, false, idx_type);
+                                    nc_device_sm_version(0) >= 80, false, idx_type, idx_off ? &idx_src : nullptr);
             }
             dump_topk_rows(d.dsa_idx, p0, T);
             sparse = d_idx_topk;
         }
+        idx_offload_tail();
         const bool kv_q8 = (kv_type == NcKvType::Q8_0);
         const size_t kv_row_b = (size_t)nc_kv_row_bytes(ATT_HD, kv_type);
         if (kv_q8) {
@@ -7330,6 +7860,8 @@ void Engine::forward(const int* ids, int T) {
                     if (kvoff.on && kv.n[0] != 'i') {  // full K/V history lives in pinned host RAM, not in the VRAM ring
                         const uint8_t* src = kv.n[0] == 'k' ? dd.h_k : dd.h_v;
                         std::memcpy(raw.data(), src, raw.size());
+                    } else if (idx_offload && kv.n[0] == 'i') {  // full BF16 indexer keys live in pinned host RAM
+                        std::memcpy(raw.data(), dd.h_ik, raw.size());
                     } else {
                         CK(cudaMemcpy(raw.data(), kv.p, raw.size(), cudaMemcpyDeviceToHost));
                     }
@@ -8105,10 +8637,18 @@ int main(int argc, char** argv) {
         std::string plan_extra;
         if (std::getenv("NCX_PLAN_DETAIL")) {
             char eb[256];
-            const uint64_t idx_cache = (uint64_t)pe.count_dsa_layers() * (uint64_t)pe.max_ctx * idx_key_row_bytes(pe.idx_type);
-            std::snprintf(eb, sizeof eb, ",\"pool_hot_slots\":%d,\"pool_scratch_slots\":%d,\"idx_cache_bytes\":%llu,\"idx_cache_mib\":%.3f",
-                          p.nhot, p.nslots - p.nhot, (unsigned long long)idx_cache, (double)idx_cache / 1048576.0);
+            const int ndsa_plan = pe.count_dsa_layers();
+            const uint64_t idx_cache = pe.idx_offload
+                ? idx_offload_vram_bytes_for(ndsa_plan, pe.idx_cache_tokens, pe.idx_type)
+                : (uint64_t)ndsa_plan * (uint64_t)pe.max_ctx * idx_key_row_bytes(pe.idx_type);
+            const uint64_t idx_host = pe.idx_offload ? idx_offload_host_bytes_for(ndsa_plan, pe.max_ctx, pe.idx_type) : 0;
+            const int max_super_s = p.full ? 0 : plan_max_super_s(pe.pack, p.nhot, p.nslots - p.nhot, tmax);
+            std::snprintf(eb, sizeof eb, ",\"pool_hot_slots\":%d,\"pool_scratch_slots\":%d,\"max_super_s\":%d,\"slot_bytes\":%llu,\"idx_cache_bytes\":%llu,\"idx_cache_mib\":%.3f,\"idx_host_bytes\":%llu,\"idx_host_mib\":%.3f,\"idx_offload\":%s",
+                          p.nhot, p.nslots - p.nhot, max_super_s, (unsigned long long)p.max_slab,
+                          (unsigned long long)idx_cache, (double)idx_cache / 1048576.0,
+                          (unsigned long long)idx_host, (double)idx_host / 1048576.0, pe.idx_offload ? "true" : "false");
             plan_extra = eb;
+            plan_extra += p.detail_json;
         }
         std::printf("{\"mode\":\"%s\",\"service_gib\":%.3f,\"trunk_gib\":%.3f,\"state_gib\":%.3f,\"scratch_gib\":%.3f,\"allocator_gib\":%.3f,\"pinned_gib\":%.3f,"
                     "\"experts_gib\":%.3f,\"experts_bytes\":%llu,\"expert_mode\":\"%s\",\"pool_slots\":%d,\"planned_used_gib\":%.3f,\"planned_start_vram_gib\":%.3f,"

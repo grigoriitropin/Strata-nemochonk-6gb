@@ -60,6 +60,19 @@ reject(["plan", "--model", "/nonexistent/pack.strata", "--ctx", "8192"], 2,
 reject(["plan", "--model", "/nonexistent/pack.strata", "--ctx", "8192"], 2,
        "NCX_QCHECK=1 requires NCX_KV_OFFLOAD=0 and NCX_ELASTIC_KV=0",
        env={"NCX_QCHECK": "1", "NCX_KV_OFFLOAD": "1"})
+reject(["plan", "--model", "/nonexistent/pack.strata", "--ctx", "8192"], 2,
+       "NCX_IDX_OFFLOAD=1 requires NCX_IDX_TYPE=bf16",
+       env={"NCX_IDX_OFFLOAD": "1", "NCX_IDX_TYPE": "q8_0"})
+reject(["plan", "--model", "/nonexistent/pack.strata", "--ctx", "8192"], 2,
+       "NCX_IDX_OFFLOAD=1 is incompatible with NCX_QCHECK=1",
+       env={"NCX_IDX_OFFLOAD": "1", "NCX_QCHECK": "1"})
+reject(["plan", "--model", "/nonexistent/pack.strata", "--ctx", "8192"], 2,
+       "NCX_IDX_OFFLOAD=1 and NCX_ELASTIC_KV=1 are incompatible",
+       env={"NCX_IDX_OFFLOAD": "1", "NCX_ELASTIC_KV": "1"})
+for value in ("-1", "abc", "1x", "", "2147483648"):
+    reject(["plan", "--model", "/nonexistent/pack.strata", "--ctx", "8192"], 2,
+           "NCX_IDX_CACHE_TOKENS must be a non-negative integer",
+           env={"NCX_IDX_OFFLOAD": "1", "NCX_IDX_CACHE_TOKENS": value})
 
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / "unsupported.strata"

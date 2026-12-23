@@ -237,13 +237,31 @@ void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, void* idx_k_cache,
                            int pos_start, int T, int idx_dim, cudaStream_t stream,
                            NcKvType kv_type = NcKvType::BF16);
 
+// Copy the last min(T, cache_c) rows of a BF16 indexer-key chunk into a ring cache at slot (pos % cache_c).
+void nc_idx_k_ring_append(const __nv_bfloat16* k_idx, void* idx_k_cache,
+                          int pos_start, int T, int idx_dim, int cache_c, cudaStream_t stream);
+
+// Partial indexer-key source selection (NCX_IDX_OFFLOAD=1): current chunk rows live in device row scratch,
+// older rows in the VRAM ring when inside [cache_low, cache_high), otherwise in mapped host history.
+struct NcDsaIdxSource {
+    const void* cur = nullptr;     // [cur_tokens, IDX_HD] BF16 normalized current-chunk keys
+    const void* host = nullptr;    // mapped host [max_ctx, IDX_HD] BF16 key history
+    const void* ring = nullptr;    // device [cache_c, IDX_HD] BF16 recent ring (nullable when cache_c == 0)
+    int cur_pos_start = 0;
+    int cur_tokens = 0;
+    int cache_c = 0;
+    int cache_low = 0;
+    int cache_high = 0;
+};
+
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const void* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
                          bool use_tc = false, bool scores_only = false,  // scores_only leaves the selection to the caller
-                         NcKvType kv_type = NcKvType::BF16);
+                         NcKvType kv_type = NcKvType::BF16,
+                         const NcDsaIdxSource* src = nullptr);
 
 // Deterministic exact top-k selection over precomputed indexer score rows.
 // Row t covers causal positions [0..pos_start+t]; keys tie-break to the lower index and output is ascending.
