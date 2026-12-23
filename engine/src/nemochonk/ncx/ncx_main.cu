@@ -2403,9 +2403,10 @@ struct Engine {
 #endif
     }
     // The mixer/FFN/embedding row scratch aliases the head of xs.h only when the decode shortcut-overlap path
-    // cannot run the mixer on a second stream concurrently with routed experts (and not in two-GPU peer mode).
+    // cannot run the mixer on a second stream concurrently with routed experts, not in two-GPU peer mode,
+    // and not when the sm_70/sm_75 FP16 trunk GEMM path aliases d_c32 into xs.h.
     bool mixer_expert_overlay() const {
-        return peer_dev < 0 && !acfg.shortcut_overlap;
+        return peer_dev < 0 && !acfg.shortcut_overlap && !f16tc_possible();
     }
     void* trunk_alloc_bytes(size_t bytes, size_t* acct) {
         const size_t off = (trunk_arena_used + 255u) & ~(size_t)255u;
