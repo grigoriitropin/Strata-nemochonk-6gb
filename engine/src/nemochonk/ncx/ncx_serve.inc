@@ -138,47 +138,93 @@ static int ncx_root_pos(const std::vector<int>& ids, int root_min) {
     return -1;
 }
 
-// host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
+// host sampler over one logits row (temperature, top_k, top_p, min_p)
 static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
-    constexpr int kMaxCandidates = 512;
     if (lg.empty()) return -1;
-    const int NC = std::min<int>(kMaxCandidates, (int)lg.size());
     auto safe_lg = [&](int id) -> float {
         const float v = lg[(size_t)id];
         return std::isfinite(v) ? v : -std::numeric_limits<float>::infinity();
     };
-    std::vector<int> idx(lg.size());
-    for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
-    std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) {
-        const float va = safe_lg(a), vb = safe_lg(b);
-        if (va != vb) return va > vb;
-        return a < b;
-    });
-    // -1 is the caller's "no finite distribution" signal: the request is ended with a
-    // diagnostic instead of emitting <unk> or sampling uniformly over control tokens.
-    const float mx = safe_lg(idx[0]);
+    if (top_k > 0) {
+        const int n = std::min<int>(top_k, (int)lg.size());
+        std::vector<int> idx(lg.size());
+        for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
+        std::partial_sort(idx.begin(), idx.begin() + n, idx.end(), [&](int a, int b) {
+            const float va = safe_lg(a), vb = safe_lg(b);
+            if (va != vb) return va > vb;
+            return a < b;
+        });
+        // -1 is the caller's "no finite distribution" signal: the request is ended with a
+        // diagnostic instead of emitting <unk> or sampling uniformly over control tokens.
+        const float mx = safe_lg(idx[0]);
+        if (!std::isfinite(mx)) return -1;
+        if (!(temp > 0.f) || !std::isfinite(temp)) return -1;
+        std::vector<double> p((size_t)n);
+        double sum = 0;
+        for (int i = 0; i < n; ++i) {
+            const float v = safe_lg(idx[(size_t)i]);
+            p[(size_t)i] = std::isfinite(v) ? std::exp((v - mx) / temp) : 0.0;
+            sum += p[(size_t)i];
+        }
+        if (!(sum > 0.0) || !std::isfinite(sum)) return -1;
+        for (auto& v : p) v /= sum;
+        int keep = n;
+        if (min_p > 0) { for (int i = 0; i < n; ++i) if (p[(size_t)i] < min_p * p[0]) { keep = i; break; } }
+        if (top_p < 1.0f) { double c = 0; for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (c >= top_p) { keep = i + 1; break; } } }
+        double tot = 0;
+        for (int i = 0; i < keep; ++i) tot += p[(size_t)i];
+        if (!(tot > 0.0) || !std::isfinite(tot)) return -1;
+        double r = std::uniform_real_distribution<double>(0.0, tot)(rng), c = 0;
+        for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (r <= c) return idx[(size_t)i]; }
+        return idx[0];
+    }
+
+    // Unlimited top_k (<= 0): consider the full vocabulary without truncating at 512.
+    float mx = -std::numeric_limits<float>::infinity();
+    int best_id = 0;
+    for (size_t i = 0; i < lg.size(); ++i) {
+        const float v = safe_lg((int)i);
+        if (v > mx) { mx = v; best_id = (int)i; }
+    }
     if (!std::isfinite(mx)) return -1;
     if (!(temp > 0.f) || !std::isfinite(temp)) return -1;
-    int n = NC;
-    if (top_k > 0) n = std::min(n, top_k);
-    std::vector<double> p((size_t)n);
-    double sum = 0;
-    for (int i = 0; i < n; ++i) {
-        const float v = safe_lg(idx[(size_t)i]);
-        p[(size_t)i] = std::isfinite(v) ? std::exp((v - mx) / temp) : 0.0;
-        sum += p[(size_t)i];
+
+    struct Cand { int id; double w; };
+    std::vector<Cand> kept;
+    const bool use_min_p = min_p > 0.0f;
+    const bool use_top_p = top_p < 1.0f;
+    const double dtemp = (double)temp;
+    const double dmx = (double)mx;
+    const double min_w = use_min_p ? (double)min_p : 0.0;
+    double total_sum = 0.0;
+    for (size_t i = 0; i < lg.size(); ++i) {
+        const float v = safe_lg((int)i);
+        if (!std::isfinite(v)) continue;
+        const double w = std::exp(((double)v - dmx) / dtemp);
+        if (use_top_p) total_sum += w;
+        if (!use_min_p || w >= min_w) kept.push_back({(int)i, w});
     }
-    if (!(sum > 0.0) || !std::isfinite(sum)) return -1;
-    for (auto& v : p) v /= sum;
-    int keep = n;
-    if (min_p > 0) { for (int i = 0; i < n; ++i) if (p[(size_t)i] < min_p * p[0]) { keep = i; break; } }
-    if (top_p < 1.0f) { double c = 0; for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (c >= top_p) { keep = i + 1; break; } } }
-    double tot = 0;
-    for (int i = 0; i < keep; ++i) tot += p[(size_t)i];
+    if (kept.empty()) return -1;
+    size_t keep = kept.size();
+    if (use_top_p) {
+        if (!(total_sum > 0.0) || !std::isfinite(total_sum)) return -1;
+        std::sort(kept.begin(), kept.end(), [](const Cand& a, const Cand& b) {
+            if (a.w != b.w) return a.w > b.w;
+            return a.id < b.id;
+        });
+        const double target = (double)top_p * total_sum;
+        double c = 0.0;
+        for (size_t i = 0; i < kept.size(); ++i) {
+            c += kept[i].w;
+            if (c >= target) { keep = i + 1; break; }
+        }
+    }
+    double tot = 0.0;
+    for (size_t i = 0; i < keep; ++i) tot += kept[i].w;
     if (!(tot > 0.0) || !std::isfinite(tot)) return -1;
-    double r = std::uniform_real_distribution<double>(0.0, tot)(rng), c = 0;
-    for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (r <= c) return idx[(size_t)i]; }
-    return idx[0];
+    double r = std::uniform_real_distribution<double>(0.0, tot)(rng), c = 0.0;
+    for (size_t i = 0; i < keep; ++i) { c += kept[i].w; if (r <= c) return kept[i].id; }
+    return use_top_p ? kept[0].id : best_id;
 }
 
 static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
