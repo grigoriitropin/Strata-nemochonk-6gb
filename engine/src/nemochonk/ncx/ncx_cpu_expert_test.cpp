@@ -64,8 +64,80 @@ double sb_ref(int code, const uint8_t* sb, int t, const uint8_t* e8p) {
 }
 const double kE2M1d[16] = {0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6};
 
+constexpr size_t kW1MxData = (size_t)I4 * (L / 2);
+constexpr size_t kW1MxScales = (size_t)I4 * (L / 32);
+constexpr size_t kW1MxBytes = kW1MxData + kW1MxScales;
+constexpr size_t kW2MxData = (size_t)L * (I4 / 2);
+constexpr size_t kW2MxScales = (size_t)L * (I4 / 32);
+constexpr size_t kW2MxBytes = kW2MxData + kW2MxScales;
+constexpr uint32_t kW2R1d2MaxExc = (uint32_t)(kW2MxScales - 4u - (size_t)L - (size_t)L * 32u) / 4u;
+
+uint64_t r1d2_exp16(uint64_t x) {
+    return ((x & 0x0003ULL) <<  0) | ((x & 0x000CULL) <<  6) |
+           ((x & 0x0030ULL) << 12) | ((x & 0x00C0ULL) << 18) |
+           ((x & 0x0300ULL) << 24) | ((x & 0x0C00ULL) << 30) |
+           ((x & 0x3000ULL) << 36) | ((x & 0xC000ULL) << 42);
+}
+
+void unpack_w1_r1d2(const uint8_t* src, uint8_t* dst) {
+    std::memcpy(dst, src, kW1MxData);
+    const uint64_t* sp = reinterpret_cast<const uint64_t*>(src + kW1MxData);
+    uint64_t* op = reinterpret_cast<uint64_t*>(dst + kW1MxData);
+    for (int r = 0; r < I4; ++r) {
+        uint64_t w = 0;
+        std::memcpy(&w, sp + r, sizeof(w));
+        const uint64_t base = (w & 0xFFu) * 0x0101010101010101ULL;
+        const uint64_t d = w >> 8;
+        op[r * 3 + 0] = base + r1d2_exp16(d & 0xFFFFu);
+        op[r * 3 + 1] = base + r1d2_exp16((d >> 16) & 0xFFFFu);
+        op[r * 3 + 2] = base + r1d2_exp16((d >> 32) & 0xFFFFu);
+    }
+}
+
+void unpack_w2_r1d2(const uint8_t* src, uint32_t src_bytes, uint8_t* dst) {
+    const uint32_t hdr = 4u + (uint32_t)L + (uint32_t)L * 32u;
+    if (src_bytes < kW2MxData + hdr) {
+        std::fprintf(stderr, "invalid MXFP4_W2_R1D2 payload size: %u\n", src_bytes);
+        std::exit(1);
+    }
+    std::memcpy(dst, src, kW2MxData);
+    const uint8_t* scol = src + kW2MxData;
+    uint32_t n_exc = 0;
+    std::memcpy(&n_exc, scol, sizeof(n_exc));
+    if (n_exc > kW2R1d2MaxExc || kW2MxData + hdr + (size_t)n_exc * 4u > src_bytes) {
+        std::fprintf(stderr, "invalid MXFP4_W2_R1D2 exception count: %u (bytes=%u)\n", n_exc, src_bytes);
+        std::exit(1);
+    }
+    const uint8_t* bases = scol + 4;
+    const uint8_t* deltas = scol + 4 + L;
+    uint8_t* so = dst + kW2MxData;
+    for (int r = 0; r < L; ++r) {
+        const uint8_t base = bases[r];
+        const uint8_t* rp = deltas + (size_t)r * 32u;
+        uint8_t* op = so + (size_t)r * (I4 / 32);
+        for (int b = 0; b < 32; ++b) {
+            const uint8_t v = rp[b];
+            op[4 * b + 0] = (uint8_t)(base + (v & 3u));
+            op[4 * b + 1] = (uint8_t)(base + ((v >> 2) & 3u));
+            op[4 * b + 2] = (uint8_t)(base + ((v >> 4) & 3u));
+            op[4 * b + 3] = (uint8_t)(base + (v >> 6));
+        }
+    }
+    const uint8_t* exc = scol + hdr;
+    for (uint32_t i = 0; i < n_exc; ++i) {
+        uint32_t w = 0;
+        std::memcpy(&w, exc + (size_t)i * 4u, sizeof(w));
+        const uint32_t idx = w >> 8;
+        if (idx >= kW2MxScales) {
+            std::fprintf(stderr, "invalid MXFP4_W2_R1D2 exception index: %u\n", idx);
+            std::exit(1);
+        }
+        so[idx] = (uint8_t)(w & 0xFFu);
+    }
+}
+
 double mat_ref(int code, const uint8_t* base, int rows, int cols, int r, int c, const uint8_t* e8p) {
-    if (code == 9) {
+    if (code == ncx::C_MXFP4) {
         const uint8_t byte = base[(size_t)r * (cols / 2) + c / 2];
         const int nib = (c & 1) ? (byte >> 4) : (byte & 15);
         const int e = base[(size_t)rows * (cols / 2) + (size_t)r * (cols / 32) + c / 32];
@@ -82,15 +154,23 @@ void fwht_d(double* s) {
     for (int i = 0; i < 128; ++i) s[i] /= std::sqrt(128.0);
 }
 
-void ref_expert(const uint8_t* slab, uint32_t w2off, int c1, int c2, int flags, const float* z, const uint8_t* e8p, double* y) {
+void ref_expert(const uint8_t* slab, uint32_t slab_bytes, uint32_t w2off, int c1, int c2, int flags, const float* z, const uint8_t* e8p, double* y) {
+    std::vector<uint8_t> w1_raw, w2_raw;
+    const uint8_t* w1 = slab;
+    if (c1 == ncx::C_MXFP4_R1D2) {
+        w1_raw.resize(kW1MxBytes);
+        unpack_w1_r1d2(slab, w1_raw.data());
+        w1 = w1_raw.data();
+        c1 = ncx::C_MXFP4;
+    }
     std::vector<double> x(L), h(I4);
     for (int i = 0; i < L; ++i) x[i] = z[i];
     if (flags & 1) for (int b = 0; b < L; b += 128) fwht_d(x.data() + b);
     for (int r = 0; r < I4; ++r) {
         double acc = 0;
-        if (c1 == 9) for (int c = 0; c < L; ++c) acc += mat_ref(9, slab, I4, L, r, c, e8p) * x[c];
+        if (c1 == ncx::C_MXFP4) for (int c = 0; c < L; ++c) acc += mat_ref(ncx::C_MXFP4, w1, I4, L, r, c, e8p) * x[c];
         else {
-            const uint8_t* rowp = slab + (size_t)r * (L / 256) * sbb(c1);
+            const uint8_t* rowp = w1 + (size_t)r * (L / 256) * sbb(c1);
             for (int s = 0; s < L / 256; ++s)
                 for (int t = 0; t < 256; ++t) acc += sb_ref(c1, rowp + (size_t)s * sbb(c1), t, e8p) * x[s * 256 + t];
         }
@@ -99,9 +179,15 @@ void ref_expert(const uint8_t* slab, uint32_t w2off, int c1, int c2, int flags, 
     }
     if (flags & 2) for (int b = 0; b < I4; b += 128) fwht_d(h.data() + b);
     const uint8_t* w2 = slab + w2off;
+    if (c2 == ncx::C_MXFP4_W2_R1D2) {
+        w2_raw.resize(kW2MxBytes);
+        unpack_w2_r1d2(w2, slab_bytes - w2off, w2_raw.data());
+        w2 = w2_raw.data();
+        c2 = ncx::C_MXFP4;
+    }
     for (int r = 0; r < L; ++r) {
         double acc = 0;
-        if (c2 == 9) for (int c = 0; c < I4; ++c) acc += mat_ref(9, w2, L, I4, r, c, e8p) * h[c];
+        if (c2 == ncx::C_MXFP4) for (int c = 0; c < I4; ++c) acc += mat_ref(ncx::C_MXFP4, w2, L, I4, r, c, e8p) * h[c];
         else {
             const uint8_t* rowp = w2 + (size_t)r * (I4 / 256) * sbb(c2);
             for (int s = 0; s < I4 / 256; ++s)
@@ -143,7 +229,14 @@ bool select_isa(ncx::NcxCpuExpertPool& pool, const char* isa) {
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 std::string pair_name(int c1, int c2) {
-    auto n = [](int c) { return c == 7 ? std::string("E8P") : c == 3 ? std::string("S3K") : c == 9 ? std::string("MX4") : std::to_string(c); };
+    auto n = [](int c) {
+        return c == 7 ? std::string("E8P") :
+               c == 3 ? std::string("S3K") :
+               c == 9 ? std::string("MX4") :
+               c == 10 ? std::string("MXR1") :
+               c == 11 ? std::string("W2R1") :
+               std::to_string(c);
+    };
     return n(c1) + "/" + n(c2);
 }
 
@@ -209,8 +302,8 @@ int main(int argc, char** argv) {
 
     auto eff_flags = [](const ncx::Expert& x) {
         uint16_t fl = x.flags;
-        if (x.c1 == ncx::C_MXFP4) fl &= (uint16_t)~1u;
-        if (x.c2 == ncx::C_MXFP4) fl &= (uint16_t)~2u;
+        if (x.c1 == ncx::C_MXFP4 || x.c1 == ncx::C_MXFP4_R1D2) fl &= (uint16_t)~1u;
+        if (x.c2 == ncx::C_MXFP4 || x.c2 == ncx::C_MXFP4_W2_R1D2) fl &= (uint16_t)~2u;
         return fl;
     };
     // slabs copied into plain host RAM (as in the engine's RAM tier)
@@ -256,7 +349,7 @@ int main(int argc, char** argv) {
             th.emplace_back([&, t] {
                 for (int j = t; j < NA; j += nt) {
                     const ncx::Expert& x = pk.experts[acc_ids[(size_t)j]];
-                    ref_expert(acc_ptr[(size_t)j], x.w2off, x.c1, x.c2, eff_flags(x), zs.data() + (size_t)j * L, pk.e8p, yref.data() + (size_t)j * L);
+                    ref_expert(acc_ptr[(size_t)j], x.bytes, x.w2off, x.c1, x.c2, eff_flags(x), zs.data() + (size_t)j * L, pk.e8p, yref.data() + (size_t)j * L);
                 }
             });
         for (auto& t : th) t.join();
@@ -350,14 +443,39 @@ int main(int argc, char** argv) {
     // ---- GPU comparison ----
     if (gpu) {
         std::printf("\n== GPU (launch_expert_pairs) vs double reference and vs CPU %s ==\n", best_isa.c_str());
-        uint8_t* d_slabs = nullptr;
-        CK(cudaMalloc(&d_slabs, (size_t)acc_bytes));
-        CK(cudaMemcpy(d_slabs, acc_buf, (size_t)acc_bytes, cudaMemcpyHostToDevice));
+        std::vector<uint8_t> gpu_host;
+        std::vector<uint64_t> gpu_off((size_t)NA);
         std::vector<ncx::ExpDesc> tab((size_t)NA);
         std::vector<int> ids((size_t)NA);
+        uint64_t gpu_total = 0;
         for (int j = 0; j < NA; ++j) {
             const ncx::Expert& x = pk.experts[acc_ids[(size_t)j]];
-            tab[(size_t)j] = {d_slabs + (acc_ptr[(size_t)j] - acc_buf), x.w2off, x.c1, x.c2, eff_flags(x)};
+            const uint32_t w1b = x.c1 == ncx::C_MXFP4_R1D2 ? (uint32_t)kW1MxBytes : x.w2off;
+            const uint32_t w2b = x.c2 == ncx::C_MXFP4_W2_R1D2 ? (uint32_t)kW2MxBytes : (x.bytes - x.w2off);
+            gpu_off[(size_t)j] = gpu_total;
+            gpu_total += ((uint64_t)w1b + w2b + 63u) & ~63ull;
+        }
+        gpu_host.resize((size_t)gpu_total);
+        for (int j = 0; j < NA; ++j) {
+            const ncx::Expert& x = pk.experts[acc_ids[(size_t)j]];
+            const uint8_t* src = acc_ptr[(size_t)j];
+            uint8_t* dst = gpu_host.data() + gpu_off[(size_t)j];
+            const uint32_t w1b = x.c1 == ncx::C_MXFP4_R1D2 ? (uint32_t)kW1MxBytes : x.w2off;
+            const uint32_t w2b = x.c2 == ncx::C_MXFP4_W2_R1D2 ? (uint32_t)kW2MxBytes : (x.bytes - x.w2off);
+            if (x.c1 == ncx::C_MXFP4_R1D2) unpack_w1_r1d2(src, dst);
+            else std::memcpy(dst, src, w1b);
+            if (x.c2 == ncx::C_MXFP4_W2_R1D2) unpack_w2_r1d2(src + x.w2off, x.bytes - x.w2off, dst + w1b);
+            else std::memcpy(dst + w1b, src + x.w2off, w2b);
+        }
+        uint8_t* d_slabs = nullptr;
+        CK(cudaMalloc(&d_slabs, (size_t)gpu_total));
+        CK(cudaMemcpy(d_slabs, gpu_host.data(), (size_t)gpu_total, cudaMemcpyHostToDevice));
+        for (int j = 0; j < NA; ++j) {
+            const ncx::Expert& x = pk.experts[acc_ids[(size_t)j]];
+            const uint8_t c1 = x.c1 == ncx::C_MXFP4_R1D2 ? (uint8_t)ncx::C_MXFP4 : x.c1;
+            const uint8_t c2 = x.c2 == ncx::C_MXFP4_W2_R1D2 ? (uint8_t)ncx::C_MXFP4 : x.c2;
+            const uint32_t w2off = x.c1 == ncx::C_MXFP4_R1D2 ? (uint32_t)kW1MxBytes : x.w2off;
+            tab[(size_t)j] = {d_slabs + gpu_off[(size_t)j], w2off, c1, c2, eff_flags(x)};
             ids[(size_t)j] = j;
         }
         std::vector<__nv_bfloat16> zb((size_t)NA * L);
@@ -424,7 +542,7 @@ int main(int argc, char** argv) {
                 for (int q = t; q < NJ; q += std::min(16, NJ)) {
                     const int tok = q / NE, e = q % NE;
                     const ncx::Expert& x = pk.experts[acc_ids[(size_t)pick6[(size_t)e]]];
-                    ref_expert(acc_ptr[(size_t)pick6[(size_t)e]], x.w2off, x.c1, x.c2, eff_flags(x), zt.data() + (size_t)tok * L, pk.e8p, yr.data() + (size_t)q * L);
+                    ref_expert(acc_ptr[(size_t)pick6[(size_t)e]], x.bytes, x.w2off, x.c1, x.c2, eff_flags(x), zt.data() + (size_t)tok * L, pk.e8p, yr.data() + (size_t)q * L);
                 }
             });
         for (auto& t : th) t.join();
