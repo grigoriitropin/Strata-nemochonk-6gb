@@ -416,15 +416,18 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
             restore_cks();
             return false;
         }
-        // Drop any superseded snapshot of the same conversation (strict prefix of full toks OR strict prefix of its prompt_len
-        // when the prior turn ended with a thinking block that follow-up turns stripped, #10551; never evict `protect`).
+        // Drop any strictly superseded snapshot of the same conversation (full toks is a strict prefix of live; never
+        // evict `protect`). Snapshots matching only `prompt_len` (e.g. a prior turn with stripped thinking, #10551, OR
+        // a sibling branch sharing the same prompt) are kept while everything fits and evicted first under pressure.
+        auto is_prompt_superseded = [&](const NcxParked& p) {
+            const size_t plen = (p.prompt_len > 0) ? (size_t)p.prompt_len : 0;
+            return plen > 0 && plen < L && plen <= p.toks.size() &&
+                   ncx_lcp(p.toks, live, plen) == plen;
+        };
         for (auto it = parked.begin(); it != parked.end();) {
             const bool strict_full = it->toks.size() < L &&
                                      ncx_lcp(it->toks, live, it->toks.size()) == it->toks.size();
-            const size_t plen = (it->prompt_len > 0) ? (size_t)it->prompt_len : 0;
-            const bool strict_prompt = plen > 0 && plen < L && plen <= it->toks.size() &&
-                                       ncx_lcp(it->toks, live, plen) == plen;
-            if ((!protect || &*it != protect) && (strict_full || strict_prompt)) {
+            if ((!protect || &*it != protect) && strict_full) {
                 parked_bytes -= it->bytes;
                 it = parked.erase(it);
             } else {
@@ -444,9 +447,16 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
         }
         while (parked_bytes + need > park_budget) {
             auto victim = parked.end();
+            bool victim_superseded = false;
             for (auto it = parked.begin(); it != parked.end(); ++it) {
                 if (protect && &*it == protect) continue;
-                if (victim == parked.end() || it->used < victim->used) victim = it;
+                const bool superseded = is_prompt_superseded(*it);
+                if (victim == parked.end() ||
+                    (superseded && !victim_superseded) ||
+                    (superseded == victim_superseded && it->used < victim->used)) {
+                    victim = it;
+                    victim_superseded = superseded;
+                }
             }
             if (victim == parked.end()) {
                 std::fprintf(stderr, "[ncx] conversation park: skip %zu tokens (no room in budget %d MiB)\n", L, opt.park_mib);
