@@ -1218,7 +1218,8 @@ def source_signature(src: n6.Source, params: dict) -> str:
         if t.path not in seen_paths:
             seen_paths.add(t.path)
             st = os.stat(t.path)
-            shards.append([os.path.basename(t.path), int(st.st_size), int(st.st_mtime_ns)])
+            sha = LayerCache._sha256_file(Path(t.path))
+            shards.append([os.path.basename(t.path), int(st.st_size), sha])
         entries.append([
             name, t.dtype, list(t.shape), int(t.nbytes),
             os.path.basename(t.path), int(t.off),
