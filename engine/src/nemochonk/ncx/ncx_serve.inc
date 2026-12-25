@@ -462,6 +462,18 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
             restore_cks();
             return false;
         }
+        // Preflight budget admission before erasing any parked entry so a rejected park leaves `parked` intact.
+        if (parked_bytes + need > park_budget) {
+            const uint64_t need_free = parked_bytes + need - park_budget;
+            uint64_t can_free = 0;
+            for (auto& p : parked)
+                if (!protect || &p != protect) can_free += p.bytes;
+            if (need_free > can_free) {
+                std::fprintf(stderr, "[ncx] conversation park: skip %zu tokens (no room in budget %d MiB)\n", L, opt.park_mib);
+                restore_cks();
+                return false;
+            }
+        }
         // Drop any strictly superseded snapshot of the same conversation (full toks is a strict prefix of live; never
         // evict `protect`). Snapshots matching only `prompt_len` (e.g. a prior turn with stripped thinking, #10551, OR
         // a sibling branch sharing the same prompt) are kept while everything fits and evicted first under pressure.
@@ -478,17 +490,6 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
                 it = parked.erase(it);
             } else {
                 ++it;
-            }
-        }
-        if (parked_bytes + need > park_budget) {
-            const uint64_t need_free = parked_bytes + need - park_budget;
-            uint64_t can_free = 0;
-            for (auto& p : parked)
-                if (!protect || &p != protect) can_free += p.bytes;
-            if (need_free > can_free) {
-                std::fprintf(stderr, "[ncx] conversation park: skip %zu tokens (no room in budget %d MiB)\n", L, opt.park_mib);
-                restore_cks();
-                return false;
             }
         }
         while (parked_bytes + need > park_budget) {
