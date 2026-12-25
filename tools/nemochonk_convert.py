@@ -515,7 +515,10 @@ def resolve_quant_so(explicit: Path | None, work_dir: Path) -> Path:
         out_dir = work_dir / "quant"
         out_dir.mkdir(parents=True, exist_ok=True)
         so = out_dir / "speedplus_quant.so"
-        if not so.is_file():
+        stamp = out_dir / "speedplus_quant.c.sha256"
+        src_sha = hashlib.sha256(src.read_bytes()).hexdigest()
+        have_sha = stamp.read_text(encoding="utf-8").strip() if stamp.is_file() else ""
+        if not so.is_file() or have_sha != src_sha:
             tmp = out_dir / f".speedplus_quant.so.tmp.{os.getpid()}"
             cmd = [
                 "cc", "-O3", "-fopenmp", "-mavx2", "-march=native", "-shared", "-fPIC",
@@ -530,6 +533,9 @@ def resolve_quant_so(explicit: Path | None, work_dir: Path) -> Path:
                     pass
                 raise RuntimeError(f"failed to compile speedplus_quant.so (rc={rc})")
             os.replace(tmp, so)
+            tmp_stamp = out_dir / f".speedplus_quant.c.sha256.tmp.{os.getpid()}"
+            tmp_stamp.write_text(src_sha + "\n", encoding="utf-8")
+            os.replace(tmp_stamp, stamp)
         return so
     raise FileNotFoundError(
         "speedplus_quant.so not provided; pass --quant-so PATH "
@@ -1170,7 +1176,10 @@ class LayerCache:
 
     def load_valid(self, lid: int, profile: str, recipe_sha: str,
                    source_sig: str, calib_sig: str,
-                   want_size: int | None = None) -> tuple[dict, Path] | None:
+                   want_size: int | None = None,
+                   encoder_sig: str | None = None) -> tuple[dict, Path] | None:
+        if not encoder_sig:
+            return None
         pbin, pmeta = self.paths(lid)
         if not pbin.is_file() or not pmeta.is_file():
             return None
@@ -1181,7 +1190,8 @@ class LayerCache:
         if (meta.get("profile") != profile or meta.get("recipe_sha256") != recipe_sha or
                 int(meta.get("lid", -1)) != lid or
                 meta.get("source_signature") != source_sig or
-                meta.get("calib_signature") != calib_sig):
+                meta.get("calib_signature") != calib_sig or
+                meta.get("encoder_signature") != encoder_sig):
             return None
         size = pbin.stat().st_size
         if int(meta.get("size_bytes", -1)) != size:
@@ -1239,6 +1249,26 @@ def layer_calib_signature(profile: str, lid: int, calib_root: Path, recipe: dict
                     break
                 h.update(b)
         h.update(b"\0")
+    return h.hexdigest()
+
+
+def encoder_signature(qlib: QuantLib) -> str:
+    h = hashlib.sha256()
+    so_path = Path(qlib.so_path)
+    h.update(b"quant_so\0")
+    with open(so_path, "rb") as f:
+        while True:
+            b = f.read(1 << 20)
+            if not b:
+                break
+            h.update(b)
+    h.update(b"\0converter\0")
+    with open(Path(__file__).resolve(), "rb") as f:
+        while True:
+            b = f.read(1 << 20)
+            if not b:
+                break
+            h.update(b)
     return h.hexdigest()
 
 
@@ -1606,10 +1636,11 @@ def compute_quality_layer(ctx: dict, lid: int, calib_sig: str) -> dict:
         except FileNotFoundError:
             pass
         raise
+    enc_sig = ctx.get("encoder_sig") or encoder_signature(qlib)
     meta = {
-        "schema": 2, "profile": "quality", "recipe_sha256": ctx["recipe_sha"],
+        "schema": 3, "profile": "quality", "recipe_sha256": ctx["recipe_sha"],
         "source_signature": ctx["source_sig"], "calib_signature": calib_sig,
-        "lid": lid,
+        "encoder_signature": enc_sig, "lid": lid,
         "size_bytes": body_off, "sha256": h.hexdigest(), "entries": entries,
     }
     ctx["cache"].write_meta(lid, meta)
@@ -1650,10 +1681,11 @@ def compute_speed_layer(ctx: dict, lid: int, calib_sig: str) -> dict:
         except FileNotFoundError:
             pass
         raise
+    enc_sig = ctx.get("encoder_sig") or encoder_signature(qlib)
     meta = {
-        "schema": 2, "profile": "speed", "recipe_sha256": ctx["recipe_sha"],
+        "schema": 3, "profile": "speed", "recipe_sha256": ctx["recipe_sha"],
         "source_signature": ctx["source_sig"], "calib_signature": calib_sig,
-        "lid": lid,
+        "encoder_signature": enc_sig, "lid": lid,
         "size_bytes": total, "sha256": h.hexdigest(),
         "slab_bytes": SPEED_SLAB_BYTES, "slab_pages": SPEED_SLAB_PAGES,
         "experts": n_exp,
@@ -1818,6 +1850,7 @@ def run_full_conversion(args, recipe: dict, recipe_sha: str, src: n6.Source,
     work_dir.mkdir(parents=True, exist_ok=True)
     cache = LayerCache(work_dir)
     src_sig = source_signature(src, params)
+    enc_sig = encoder_signature(qlib)
     n_exp = int(dims["NEXP"])
     total_exp = len(topo["moe_lids"]) * n_exp
     if total_exp != 14336:
@@ -1826,7 +1859,7 @@ def run_full_conversion(args, recipe: dict, recipe_sha: str, src: n6.Source,
     ctx = {
         "src": src, "qlib": qlib, "recipe": recipe, "recipe_sha": recipe_sha,
         "n_exp": n_exp, "dims": dims, "calib_root": calib_root, "cache": cache,
-        "source_sig": src_sig,
+        "source_sig": src_sig, "encoder_sig": enc_sig,
     }
 
     t_start = time.time()
@@ -1840,7 +1873,10 @@ def run_full_conversion(args, recipe: dict, recipe_sha: str, src: n6.Source,
         calib_sig = layer_calib_signature(profile, lid, calib_root, recipe)
         reused = None
         if args.resume:
-            reused = cache.load_valid(lid, profile, recipe_sha, src_sig, calib_sig, want_size)
+            reused = cache.load_valid(
+                lid, profile, recipe_sha, src_sig, calib_sig, want_size,
+                encoder_sig=enc_sig,
+            )
             if reused is not None:
                 meta, pbin = reused
                 layer_metas[lid] = meta
