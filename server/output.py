@@ -196,20 +196,24 @@ class OutputParser:
     def finish(self) -> list[tuple]:
         return self.feed("", final=True)
 
-    def _next_genuine_call(self) -> int:
-        """Offset in `self.buf` of the next genuine special [TOOL_CALLS] token, or -1."""
-        if not self.buf or not self._genuine_calls:
+    def _next_genuine_call_in(self, text: str, text_start: int) -> int:
+        """Offset in `text` (whose stream start is `text_start`) of the next genuine [TOOL_CALLS] token, or -1."""
+        if not text or not self._genuine_calls:
             return -1
-        buf_start = self._stream_pos - len(self.buf)
-        while self._genuine_calls and self._genuine_calls[0] < buf_start:
+        text_end = text_start + len(text)
+        while self._genuine_calls and self._genuine_calls[0] < text_start:
             self._genuine_calls.pop(0)
         for pos in self._genuine_calls:
-            if pos >= self._stream_pos:
+            if pos >= text_end:
                 break
-            rel = pos - buf_start
-            if rel >= 0 and pos + len(CALLS) <= self._stream_pos and self.buf.startswith(CALLS, rel):
+            rel = pos - text_start
+            if rel >= 0 and pos + len(CALLS) <= text_end and text.startswith(CALLS, rel):
                 return rel
         return -1
+
+    def _next_genuine_call(self) -> int:
+        """Offset in `self.buf` of the next genuine special [TOOL_CALLS] token, or -1."""
+        return self._next_genuine_call_in(self.buf, self._stream_pos - len(self.buf))
 
     def _abort_unclosed_args(self, out: list[tuple]) -> bool:
         """Return a damaged call as text; resync on the next genuine special [TOOL_CALLS].
@@ -435,6 +439,13 @@ class OutputParser:
         self._s_raw += buf
         self.buf = ""
         if len(self._s_raw) > self.max_args_chars or final:
+            rel = self._next_genuine_call_in(self._s_raw, self._stream_pos - len(self._s_raw))
+            if rel > 0:
+                out.append(("tool_call_abort", self._call_text + self._s_raw[:rel]))
+                self.buf = self._s_raw[rel:]
+                self._reset_stream()
+                self.state, self.name, self._call_text = "text", "", ""
+                return True
             out.append(("tool_call_abort", self._call_text + self._s_raw))
             self._reset_stream()
             self.state, self.name, self._call_text = "text", "", ""

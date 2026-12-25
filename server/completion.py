@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator
@@ -11,6 +12,8 @@ from .engine import NcxServeEngine
 from .output import OutputParser, StopFilter
 from .progress import ProgressReporter
 from .tokenizer import Tokenizer
+
+BUFFER_KEEPALIVE_S = 5.0
 
 
 @dataclass
@@ -135,12 +138,16 @@ def run_completion(
         if cancel_event is not None
         else engine_stop
     )
+    engine_beat = float(getattr(engine, "queue_beat_s", BUFFER_KEEPALIVE_S))
+    keepalive_s = min(BUFFER_KEEPALIVE_S, engine_beat) if engine_beat > 0 else BUFFER_KEEPALIVE_S
+    last_emit = time.monotonic()
     stream = engine.generate(prompt_ids, max_new, sampling, cancel_event=combined_cancel)
     with contextlib.closing(stream):
         for item in stream:
             kind = item[0]
             if kind == "ping":
                 yield ("ping", item[1])
+                last_emit = time.monotonic()
                 continue
             if kind == "token":
                 if stop_hit:
@@ -156,6 +163,7 @@ def run_completion(
                 if was_thinking:
                     reasoning_tokens += 1
                 text = detok.feed(tid)
+                emitted = False
                 if text:
                     special = (
                         tokenizer.special_token_text(tid)
@@ -171,8 +179,12 @@ def run_completion(
                                 reporter.set_phase("answering")
                             elif event[0] in ("tool_call", "tool_call_start"):
                                 reporter.set_phase(f"writing a tool call: {event[1]}")
+                        if parser.state == "args" and parser.name.strip():
+                            reporter.set_phase(f"writing a tool call: {parser.name.strip()}")
                     for delta in convert(events):
                         yield delta
+                        emitted = True
+                        last_emit = time.monotonic()
                     if reporter is not None:
                         reporter.note_token(parser.in_think)
                     if stop_filter.hit is not None:
@@ -180,6 +192,9 @@ def run_completion(
                         engine_stop.set()
                 elif reporter is not None:
                     reporter.note_token(parser.in_think)
+                if not emitted and not stop_hit and (time.monotonic() - last_emit) >= keepalive_s:
+                    yield ("ping", None)
+                    last_emit = time.monotonic()
                 continue
             if kind == "progress":
                 progress = item[1]
@@ -190,6 +205,7 @@ def run_completion(
                         progress.get("tok_s"),
                     )
                 yield ("ping", progress)
+                last_emit = time.monotonic()
                 continue
             if kind in ("resume", "done"):
                 if kind == "resume":

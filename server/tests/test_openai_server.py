@@ -714,6 +714,23 @@ class OutputParserTests(unittest.TestCase):
         events = p.feed(raw, final=True)
         self.assertEqual(events, [("content", raw)])
 
+    def test_stream_args_recovers_after_unclosed_quote_on_genuine_special_token(self) -> None:
+        p = OutputParser(tools=["calc"], declared_only=True, stream_args=True)
+        events: list[tuple] = []
+        for text, special in (
+            ("[TOOL_CALLS]", "[TOOL_CALLS]"),
+            ('calc[ARGS]{"bad[ARGS]{"a":1}}', None),
+            ("[TOOL_CALLS]", "[TOOL_CALLS]"),
+            ('calc[ARGS]{"ok":2}', None),
+        ):
+            events.extend(p.feed(text, special=special))
+        events.extend(p.finish())
+        self.assertTrue(any(e[0] == "tool_call_abort" for e in events))
+        done = [e for e in events if e[0] == "tool_call_done"]
+        self.assertEqual(len(done), 1)
+        self.assertEqual(done[0][1], "calc")
+        self.assertEqual(json.loads(done[0][2]), {"ok": 2})
+
     def test_stop_filter_holds_partial_match(self) -> None:
         sf = StopFilter(["STOP", "END"])
         pieces = ["hello ST", "OP rest"]
@@ -1399,6 +1416,31 @@ class HttpServerTests(unittest.TestCase):
             for e in events if e.get("choices")
             for tc in e["choices"][0]["delta"].get("tool_calls", [])
         ]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["index"], 0)
+        self.assertEqual(calls[0]["type"], "function")
+        self.assertEqual(calls[0]["function"]["name"], "calc")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"x": 2, "label": "ok"})
+        self.assertEqual(events[-1]["choices"][0]["finish_reason"], "tool_calls")
+
+    def test_streaming_tool_call_live_args_opt_in(self) -> None:
+        harness, tok = self.make_harness([])
+        tokens = tok.encode('[TOOL_CALLS]calc[ARGS]{"x":2,"label":"ok"}', parse_special=True)
+        harness.close()
+        harness, _tok = self.make_harness(tokens, env={"STRATA_STREAM_TOOL_ARGS": "1"})
+        status, events, done = harness.sse({
+            "model": "m",
+            "stream": True,
+            "messages": [{"role": "user", "content": "calc"}],
+            "tools": [{"type": "function", "function": {"name": "calc", "parameters": {"type": "object"}}}],
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(done)
+        calls = [
+            tc
+            for e in events if e.get("choices")
+            for tc in e["choices"][0]["delta"].get("tool_calls", [])
+        ]
         self.assertGreaterEqual(len(calls), 2)
         self.assertEqual(calls[0]["index"], 0)
         self.assertEqual(calls[0]["type"], "function")
@@ -1412,6 +1454,97 @@ class HttpServerTests(unittest.TestCase):
         glued = "".join(c["function"]["arguments"] for c in calls)
         self.assertEqual(json.loads(glued), {"x": 2, "label": "ok"})
         self.assertEqual(events[-1]["choices"][0]["finish_reason"], "tool_calls")
+
+    def test_streaming_malformed_call_recovers_and_keeps_alive(self) -> None:
+        tools = [{"type": "function", "function": {"name": "vehir_shell", "parameters": {"type": "object"}}}]
+        good = {"request": {"nested": [1, {"literal": "[TOOL_CALLS]"}], "quoted": 'a"b'}}
+        pieces = [
+            ("[THINK]", True), ("plan", False), ("[/THINK]", True),
+            ("[TOOL_CALLS]", True), ("vehir_shell", False), ("[ARGS]", True), (json.dumps(good), False),
+            ("[TOOL_CALLS]", True), ("vehir_shell", False), ("[ARGS]", True),
+            ('{"request[ARGS]{"tool": "render-unified-package-source-content", '
+             '"package": "publish-generation-configuration-through-content-store", '
+             '"route": "1.header"}}', False),
+            ("[TOOL_CALLS]", True), ("vehir_shell", False), ("[ARGS]", True),
+            ('{"request": {"tool": "render-unified-package-source-content", '
+             '"package": "unified-content-addressed-storage-backend", "route": "header"}}', False),
+            ("[TOOL_CALLS]", True), ("vehir_shell", False), ("[ARGS]", True),
+            ('{"request": {"tool": "render-unified-package-source-content", '
+             '"package": "unified-storage-admit-object-payload", "route": "header"}}', False),
+        ]
+        harness, tok = self.make_harness([])
+        tokens: list[int] = []
+        for text, is_special in pieces:
+            tokens.extend([tok.ids[text]] if is_special else tok.encode(text, parse_special=False))
+        harness.close()
+        harness, _tok = self.make_harness(tokens)
+        req = {"model": "m", "messages": [{"role": "user", "content": "go"}], "tools": tools}
+        ns_status, ns_body = harness.chat(req)
+        self.assertEqual(ns_status, 200, ns_body)
+        ns_calls = [
+            (c["function"]["name"], json.loads(c["function"]["arguments"]))
+            for c in ns_body["choices"][0]["message"]["tool_calls"]
+        ]
+        self.assertEqual(len(ns_calls), 3)
+
+        st_status, events, done = harness.sse({**req, "stream": True})
+        self.assertEqual(st_status, 200)
+        self.assertTrue(done)
+        self.assertEqual(events[-1]["choices"][0]["finish_reason"], "tool_calls")
+        assembled: dict[int, tuple[str, str, str]] = {}
+        reasoning = []
+        for e in events:
+            if not e.get("choices"):
+                continue
+            delta = e["choices"][0]["delta"]
+            reasoning.append(delta.get("reasoning_content", ""))
+            for tc in delta.get("tool_calls", []):
+                idx = tc["index"]
+                if idx not in assembled:
+                    self.assertEqual(tc["type"], "function")
+                    self.assertTrue(tc["id"])
+                    assembled[idx] = (tc["id"], tc["function"]["name"], tc["function"]["arguments"])
+                else:
+                    self.assertNotIn("id", tc)
+                    cid, name, args = assembled[idx]
+                    assembled[idx] = (cid, name, args + tc["function"]["arguments"])
+        self.assertEqual(list(assembled), [0, 1, 2])
+        self.assertEqual(len({v[0] for v in assembled.values()}), 3)
+        st_calls = [(v[1], json.loads(v[2])) for v in assembled.values()]
+        self.assertEqual(st_calls, ns_calls)
+        self.assertEqual("".join(reasoning), "plan")
+
+        # Slow buffered tool call must emit SSE keep-alive comments without breaking JSON.
+        slow_script = FAKE_ENGINE.replace(
+            "import os\n", "import os\nimport time\n", 1
+        ).replace(
+            '    for tid in tokens:\n        out("T %d" % tid)',
+            '    for tid in tokens:\n        time.sleep(0.02)\n        out("T %d" % tid)',
+        )
+        slow_pieces = [
+            ("[TOOL_CALLS]", True), ("vehir_shell", False), ("[ARGS]", True),
+            ('{"request":"' + ("x" * 30) + '"}', False),
+        ]
+        slow_tokens: list[int] = []
+        for text, is_special in slow_pieces:
+            slow_tokens.extend([tok.ids[text]] if is_special else tok.encode(text, parse_special=False))
+        harness2, _ = self.make_harness(slow_tokens, script=slow_script, env={"STRATA_QUEUE_BEAT_S": "0.2"})
+        status, raw = harness2.request("POST", "/v1/chat/completions", payload={**req, "stream": True})
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(raw.count(b": keep-alive\n\n"), 1, raw)
+        self.assertIn(b"data: [DONE]\n\n", raw)
+        data_events = [
+            json.loads(line[6:])
+            for line in raw.decode("utf-8").splitlines()
+            if line.startswith("data: ") and line[6:] != "[DONE]"
+        ]
+        slow_calls = [
+            tc for e in data_events if e.get("choices")
+            for tc in e["choices"][0]["delta"].get("tool_calls", [])
+        ]
+        self.assertEqual(len(slow_calls), 1)
+        self.assertEqual(json.loads(slow_calls[0]["function"]["arguments"]), {"request": "x" * 30})
+        self.assertEqual(data_events[-1]["choices"][0]["finish_reason"], "tool_calls")
 
     def test_streaming_tool_call_matches_nonstream_and_handles_multiple(self) -> None:
         raw = (

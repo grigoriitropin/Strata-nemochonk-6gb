@@ -458,6 +458,10 @@ def prepare_chat_request(req: Any) -> ChatRequest:
     )
 
 
+def _stream_tool_args_enabled() -> bool:
+    return os.environ.get("STRATA_STREAM_TOOL_ARGS", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _usage_payload(info: CompletionInfo) -> dict[str, Any]:
     return {
         "prompt_tokens": info.prompt_tokens,
@@ -978,7 +982,7 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
             cancel_event=cancel_event,
             tools=request.parser_tools if request.parser_tools is not None else request.tools,
             declared_only=True,
-            stream_tools=True,
+            stream_tools=_stream_tool_args_enabled(),
             raw_ids=raw_ids,
         )
         sending = True

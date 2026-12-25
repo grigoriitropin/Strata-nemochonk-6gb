@@ -69,9 +69,11 @@ retrieval/KLD on deep context.
 
 - `POST /v1/chat/completions` — OpenAI Chat Completions, non-streaming JSON and
   SSE (`stream: true`, `stream_options.include_usage`). When `stream: true`,
-  `delta.tool_calls[index].function.arguments` is streamed live as tokens are
-  generated (incomplete calls on `STOP`/truncation/invalid JSON are aborted
-  without emitting `finish_reason: "tool_calls"`).
+  tool calls are buffered until their JSON arguments validate (emitting
+  `: keep-alive` SSE comments during long buffered calls) so malformed calls
+  fall back cleanly to text and subsequent calls recover identically to
+  non-streaming. Set `STRATA_STREAM_TOOL_ARGS=1` to opt into live incremental
+  streaming of `delta.tool_calls[index].function.arguments`.
 - `GET /v1/models` and `GET /v1/models/{id}` — includes the Strata/llama.cpp
   metadata fields (`meta.n_ctx`, `max_model_len`, `context_length`,
   `max_context_length`, `limit`, `architecture`), so clients such as `pi-strata`
