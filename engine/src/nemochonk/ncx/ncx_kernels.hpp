@@ -92,4 +92,9 @@ void launch_routed_experts(const ExpDesc* tab, const int* d_ids, const float* d_
                            int K10, float clamp_scale, const uint8_t* e8p, ExpertScratch& sc, __nv_bfloat16* z_out,
                            cudaStream_t st);
 
+struct LogitCand { int32_t id; float val; };
+void launch_filter_logits(const float* logits, int vocab, const float* d_max_val, float offset, int32_t* d_cnt,
+                          LogitCand* d_out, int max_out, cudaStream_t st,
+                          int top_k = 0, uint32_t* d_hist = nullptr, float* d_cut = nullptr);
+
 }  // namespace ncx

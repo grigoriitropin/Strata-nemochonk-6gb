@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
 #include <vector>
 
 namespace ncx::poolpolicy {
@@ -217,40 +218,218 @@ inline MissSplit classify_misses(const std::vector<int>& present, int base_g,
     return out;
 }
 
+struct NoHomeless {
+    constexpr bool operator()(int) const noexcept { return false; }
+};
+
 // Least-recently-used slot in [lo, hi): exact-size slots first, else the LRU slot that is large enough.
 // Protected slots and slots promoted in the current token generation (skip_promo_gen, hot region only)
-// are skipped.
+// are skipped. When keep_homeless is true, first scans skipping occupied homeless slots
+// (g >= 0 && is_homeless(g)), falling back to all slots if no victim is found.
+template <class IsHomelessFn>
+inline int pick_victim_lru(int lo, int hi, bool skip_promo_gen,
+                           const std::vector<uint32_t>& slot_cap,
+                           const std::vector<int>& slot_g,
+                           const std::vector<uint64_t>& last,
+                           const std::vector<char>& protect,
+                           const std::vector<uint64_t>& slot_promo_gen, uint64_t promo_gen,
+                           uint32_t need,
+                           bool keep_homeless,
+                           IsHomelessFn is_homeless) {
+    const int n = (int)slot_cap.size();
+    if (lo < 0) lo = 0;
+    if (hi > n) hi = n;
+    auto scan = [&](bool skip_homeless) -> int {
+        int best = -1, best_any = -1;
+        uint64_t bl = ~0ull, bl_any = ~0ull;
+        for (int s = lo; s < hi; ++s) {
+            if ((size_t)s < protect.size() && protect[(size_t)s]) continue;
+            if (skip_promo_gen && (size_t)s < slot_promo_gen.size() && slot_promo_gen[(size_t)s] == promo_gen) continue;
+            const uint32_t cap = slot_cap[(size_t)s];
+            if (cap < need) continue;
+            if (skip_homeless) {
+                const int g = (size_t)s < slot_g.size() ? slot_g[(size_t)s] : -1;
+                if (g >= 0 && is_homeless(g)) continue;
+            }
+            const uint64_t lu = (size_t)s < last.size() ? last[(size_t)s] : 0;
+            if (cap == need) {
+                if (best < 0 || lu < bl) { bl = lu; best = s; }
+            } else if (best_any < 0 || lu < bl_any) {
+                bl_any = lu;
+                best_any = s;
+            }
+        }
+        return best >= 0 ? best : best_any;
+    };
+    if (keep_homeless) {
+        const int v = scan(true);
+        if (v >= 0) return v;
+    }
+    return scan(false);
+}
+
 inline int pick_victim_lru(int lo, int hi, bool skip_promo_gen,
                            const std::vector<uint32_t>& slot_cap,
                            const std::vector<uint64_t>& last,
                            const std::vector<char>& protect,
                            const std::vector<uint64_t>& slot_promo_gen, uint64_t promo_gen,
                            uint32_t need) {
-    int best = -1, best_any = -1;
-    uint64_t bl = ~0ull, bl_any = ~0ull;
-    const int n = (int)slot_cap.size();
-    if (lo < 0) lo = 0;
-    if (hi > n) hi = n;
-    for (int s = lo; s < hi; ++s) {
-        if ((size_t)s < protect.size() && protect[(size_t)s]) continue;
-        if (skip_promo_gen && (size_t)s < slot_promo_gen.size() && slot_promo_gen[(size_t)s] == promo_gen) continue;
-        const uint32_t cap = slot_cap[(size_t)s];
-        if (cap < need) continue;
-        const uint64_t lu = (size_t)s < last.size() ? last[(size_t)s] : 0;
-        if (cap == need) {
-            if (lu < bl) { bl = lu; best = s; }
-        } else if (lu < bl_any) {
-            bl_any = lu;
-            best_any = s;
-        }
-    }
-    return best >= 0 ? best : best_any;
+    static const std::vector<int> kNoSlotG;
+    return pick_victim_lru(lo, hi, skip_promo_gen, slot_cap, kNoSlotG, last, protect,
+                           slot_promo_gen, promo_gen, need, false, NoHomeless{});
 }
+
+// O(1) bucketed LRU victim structure over hot slots (adapted from 0cf920432 P22).
+// Per distinct sorted slot_cap, maintains 3 intrusive doubly-linked list buckets ordered by (last[s], s):
+// FREE_BUCKET (0), RAM_BUCKET (1), and HOMELESS_BUCKET (2), matching pick_victim_lru bit-for-bit.
+struct VictimLru {
+    static constexpr int FREE_BUCKET = 0;
+    static constexpr int RAM_BUCKET = 1;
+    static constexpr int HOMELESS_BUCKET = 2;
+    static constexpr int STRIDE = 3;
+
+    bool ready = false;
+    int nhot_cap = 0;
+    std::vector<uint32_t> caps;
+    std::vector<int> slot_ci;
+    std::vector<int> slot_bkt;
+    std::vector<int> prev, next;
+    std::vector<int> head, tail;
+
+    void clear() {
+        ready = false;
+        nhot_cap = 0;
+        caps.clear();
+        slot_ci.clear();
+        slot_bkt.clear();
+        prev.clear();
+        next.clear();
+        head.clear();
+        tail.clear();
+    }
+
+    void unlink(int s) {
+        if (s < 0 || s >= (int)slot_bkt.size()) return;
+        const int b = slot_bkt[(size_t)s];
+        if (b < 0) return;
+        const int p = prev[(size_t)s], n = next[(size_t)s];
+        if (p >= 0) next[(size_t)p] = n; else head[(size_t)b] = n;
+        if (n >= 0) prev[(size_t)n] = p; else tail[(size_t)b] = p;
+        prev[(size_t)s] = next[(size_t)s] = -1;
+        slot_bkt[(size_t)s] = -1;
+    }
+
+    void push_back(int s, int b) {
+        const int t = tail[(size_t)b];
+        prev[(size_t)s] = t;
+        next[(size_t)s] = -1;
+        if (t >= 0) next[(size_t)t] = s; else head[(size_t)b] = s;
+        tail[(size_t)b] = s;
+        slot_bkt[(size_t)s] = b;
+    }
+
+    template <class IsHomelessFn>
+    int bucket_for(int s, int g, IsHomelessFn is_homeless) const {
+        const int ci = slot_ci[(size_t)s];
+        const int lb = (g < 0) ? FREE_BUCKET : (is_homeless(g) ? HOMELESS_BUCKET : RAM_BUCKET);
+        return ci * STRIDE + lb;
+    }
+
+    template <class IsHomelessFn>
+    void touch(int s, int g, IsHomelessFn is_homeless) {
+        if (!ready || s < 0 || s >= nhot_cap) return;
+        const int b = bucket_for(s, g, is_homeless);
+        if (slot_bkt[(size_t)s] == b && tail[(size_t)b] == s) return;
+        unlink(s);
+        push_back(s, b);
+    }
+
+    template <class IsHomelessFn>
+    void rebuild(int nhot_active, const std::vector<uint32_t>& slot_cap,
+                 const std::vector<int>& slot_g, const std::vector<uint64_t>& last,
+                 IsHomelessFn is_homeless) {
+        clear();
+        const int n = std::min<int>(nhot_active, (int)slot_cap.size());
+        if (n <= 0) return;
+        nhot_cap = n;
+        for (int s = 0; s < n; ++s) {
+            const uint32_t c = slot_cap[(size_t)s];
+            if (std::find(caps.begin(), caps.end(), c) == caps.end()) caps.push_back(c);
+        }
+        std::sort(caps.begin(), caps.end());
+        slot_ci.resize((size_t)n, 0);
+        for (int s = 0; s < n; ++s) {
+            const uint32_t c = slot_cap[(size_t)s];
+            slot_ci[(size_t)s] = (int)(std::lower_bound(caps.begin(), caps.end(), c) - caps.begin());
+        }
+        slot_bkt.assign((size_t)n, -1);
+        prev.assign((size_t)n, -1);
+        next.assign((size_t)n, -1);
+        head.assign(caps.size() * STRIDE, -1);
+        tail.assign(caps.size() * STRIDE, -1);
+        std::vector<int> ord((size_t)n);
+        std::iota(ord.begin(), ord.end(), 0);
+        std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+            const uint64_t la = (size_t)a < last.size() ? last[(size_t)a] : 0;
+            const uint64_t lb = (size_t)b < last.size() ? last[(size_t)b] : 0;
+            if (la != lb) return la < lb;
+            return a < b;
+        });
+        for (int s : ord) {
+            const int g = (size_t)s < slot_g.size() ? slot_g[(size_t)s] : -1;
+            push_back(s, bucket_for(s, g, is_homeless));
+        }
+        ready = true;
+    }
+
+    int pick_victim(const std::vector<uint64_t>& last,
+                    const std::vector<char>& protect,
+                    const std::vector<uint64_t>& slot_promo_gen, uint64_t promo_gen,
+                    uint32_t need, bool keep_homeless) const {
+        if (!ready) return -1;
+        auto first_eligible = [&](int b) -> int {
+            for (int s = head[(size_t)b]; s >= 0; s = next[(size_t)s]) {
+                if ((size_t)s < protect.size() && protect[(size_t)s]) continue;
+                if ((size_t)s < slot_promo_gen.size() && slot_promo_gen[(size_t)s] == promo_gen) continue;
+                return s;
+            }
+            return -1;
+        };
+        auto scan = [&](bool skip_homeless) -> int {
+            int best = -1, best_any = -1;
+            uint64_t bl = ~0ull, bl_any = ~0ull;
+            for (size_t ci = 0; ci < caps.size(); ++ci) {
+                const uint32_t cap = caps[ci];
+                if (cap < need) continue;
+                const bool exact = (cap == need);
+                if (!exact && best >= 0) break;
+                const int base_b = (int)ci * STRIDE;
+                const int n_bkts = skip_homeless ? 2 : 3;
+                for (int lb = 0; lb < n_bkts; ++lb) {
+                    const int s = first_eligible(base_b + lb);
+                    if (s < 0) continue;
+                    const uint64_t lu = (size_t)s < last.size() ? last[(size_t)s] : 0;
+                    if (exact) {
+                        if (best < 0 || lu < bl || (lu == bl && s < best)) { bl = lu; best = s; }
+                    } else {
+                        if (best_any < 0 || lu < bl_any || (lu == bl_any && s < best_any)) { bl_any = lu; best_any = s; }
+                    }
+                }
+            }
+            return best >= 0 ? best : best_any;
+        };
+        if (keep_homeless) {
+            const int v = scan(true);
+            if (v >= 0) return v;
+        }
+        return scan(false);
+    }
+};
 
 // Heat-density victim selection: lowest heat/bytes among unprotected hot slots, exact-size first,
 // free slots first (-1 score), ties broken by LRU. Slots promoted in the current token generation
-// are skipped.
-template <class BytesFn>
+// are skipped. When keep_homeless is true, prefers RAM-backed/free slots before homeless slots.
+template <class BytesFn, class IsHomelessFn = NoHomeless>
 inline int pick_victim_heat(int nhot,
                             const std::vector<uint32_t>& slot_cap,
                             const std::vector<int>& slot_g,
@@ -258,27 +437,37 @@ inline int pick_victim_heat(int nhot,
                             const std::vector<char>& protect,
                             const std::vector<uint64_t>& slot_promo_gen, uint64_t promo_gen,
                             const std::vector<float>& heat, BytesFn bytes_of,
-                            uint32_t need) {
-    int best = -1, best_any = -1;
-    double bs = 1e30, bs_any = 1e30;
-    uint64_t bl = ~0ull, bl_any = ~0ull;
+                            uint32_t need,
+                            bool keep_homeless = false,
+                            IsHomelessFn is_homeless = {}) {
     const int n = std::min<int>(nhot, (int)slot_cap.size());
-    for (int s = 0; s < n; ++s) {
-        if ((size_t)s < protect.size() && protect[(size_t)s]) continue;
-        if ((size_t)s < slot_promo_gen.size() && slot_promo_gen[(size_t)s] == promo_gen) continue;
-        const uint32_t cap = slot_cap[(size_t)s];
-        if (cap < need) continue;
-        const int gv = (size_t)s < slot_g.size() ? slot_g[(size_t)s] : -1;
-        const double sc = gv < 0 ? -1.0
-                                 : density(heat[(size_t)gv], bytes_of((size_t)gv));
-        const uint64_t lu = (size_t)s < last.size() ? last[(size_t)s] : 0;
-        if (cap == need) {
-            if (sc < bs || (sc == bs && lu < bl)) { bs = sc; bl = lu; best = s; }
-        } else {
-            if (sc < bs_any || (sc == bs_any && lu < bl_any)) { bs_any = sc; bl_any = lu; best_any = s; }
+    auto scan = [&](bool skip_homeless) -> int {
+        int best = -1, best_any = -1;
+        double bs = 1e30, bs_any = 1e30;
+        uint64_t bl = ~0ull, bl_any = ~0ull;
+        for (int s = 0; s < n; ++s) {
+            if ((size_t)s < protect.size() && protect[(size_t)s]) continue;
+            if ((size_t)s < slot_promo_gen.size() && slot_promo_gen[(size_t)s] == promo_gen) continue;
+            const uint32_t cap = slot_cap[(size_t)s];
+            if (cap < need) continue;
+            const int gv = (size_t)s < slot_g.size() ? slot_g[(size_t)s] : -1;
+            if (skip_homeless && gv >= 0 && is_homeless(gv)) continue;
+            const double sc = gv < 0 ? -1.0
+                                     : density(heat[(size_t)gv], bytes_of((size_t)gv));
+            const uint64_t lu = (size_t)s < last.size() ? last[(size_t)s] : 0;
+            if (cap == need) {
+                if (sc < bs || (sc == bs && lu < bl)) { bs = sc; bl = lu; best = s; }
+            } else {
+                if (sc < bs_any || (sc == bs_any && lu < bl_any)) { bs_any = sc; bl_any = lu; best_any = s; }
+            }
         }
+        return best >= 0 ? best : best_any;
+    };
+    if (keep_homeless) {
+        const int v = scan(true);
+        if (v >= 0) return v;
     }
-    return best >= 0 ? best : best_any;
+    return scan(false);
 }
 
 struct PromoPlanItem {
@@ -297,7 +486,7 @@ struct PromoPlan {
 // Plan async background promotions for CPU-computed misses: rank by heat-density, keep at most
 // promo_budget, require heat/miss_heat threshold and heat-density better than the victim by margin.
 // Chosen slots are marked in `protect`; the caller applies the slot/table/fetch side effects.
-template <class BytesFn>
+template <class BytesFn, class IsHomelessFn = NoHomeless>
 inline PromoPlan plan_async_promos(const std::vector<int>& candidates, int base_g,
                                    int promo_budget, int nhot,
                                    const std::vector<int>& res,
@@ -309,7 +498,9 @@ inline PromoPlan plan_async_promos(const std::vector<int>& candidates, int base_
                                    const std::vector<uint64_t>& last,
                                    std::vector<char>& protect,
                                    const std::vector<uint64_t>& slot_promo_gen, uint64_t promo_gen,
-                                   float margin) {
+                                   float margin,
+                                   bool keep_homeless = false,
+                                   IsHomelessFn is_homeless = {}) {
     PromoPlan plan;
     if (candidates.empty() || promo_budget <= 0 || nhot <= 0) {
         plan.skipped_budget = (int)candidates.size();
@@ -338,7 +529,8 @@ inline PromoPlan plan_async_promos(const std::vector<int>& candidates, int base_
         }
         const uint32_t bytes_g = bytes_of((size_t)g);
         const int s = pick_victim_heat(nhot, slot_cap, slot_g, last, protect, slot_promo_gen,
-                                       promo_gen, heat, bytes_of, bytes_g);
+                                       promo_gen, heat, bytes_of, bytes_g,
+                                       keep_homeless, is_homeless);
         if (s < 0) {
             ++plan.skipped_no_slot;
             continue;
@@ -362,7 +554,7 @@ inline PromoPlan plan_async_promos(const std::vector<int>& candidates, int base_
 // Dry run of the decode admission loop: can all missing experts be admitted into the hot region,
 // plus up to tmp_capacity scratch slots for cold (pool_heat) misses, with the same victim selection
 // and same-token promotion guard as the real path?
-template <class BytesFn>
+template <class BytesFn, class IsHomelessFn = NoHomeless>
 inline bool simulate_hot_fits(const std::vector<int>& miss, int base_g,
                               int nhot, int tmp_capacity,
                               const std::vector<uint32_t>& slot_cap,
@@ -371,7 +563,9 @@ inline bool simulate_hot_fits(const std::vector<int>& miss, int base_g,
                               const std::vector<float>& heat, BytesFn bytes_of,
                               const std::vector<char>& protect_in,
                               const std::vector<uint64_t>& slot_promo_gen, uint64_t promo_gen,
-                              bool pool_heat) {
+                              bool pool_heat,
+                              bool keep_homeless = false,
+                              IsHomelessFn is_homeless = {}) {
     if (miss.empty()) return true;
     std::vector<char> protect = protect_in;
     std::vector<uint64_t> last = last_in;
@@ -382,7 +576,8 @@ inline bool simulate_hot_fits(const std::vector<int>& miss, int base_g,
         const uint32_t need = bytes_of((size_t)g);
         if (pool_heat) {
             const int s = pick_victim_heat(nhot, slot_cap, slot_g, last, protect,
-                                           slot_promo_gen, promo_gen, heat, bytes_of, need);
+                                           slot_promo_gen, promo_gen, heat, bytes_of, need,
+                                           keep_homeless, is_homeless);
             if (s >= 0) {
                 const int gv = (size_t)s < slot_g.size() ? slot_g[(size_t)s] : -1;
                 if (gv >= 0) {
@@ -400,8 +595,9 @@ inline bool simulate_hot_fits(const std::vector<int>& miss, int base_g,
             if (tmp_used < tmp_capacity) { ++tmp_used; continue; }
             return false;
         }
-        const int s = pick_victim_lru(0, nhot, true, slot_cap, last, protect,
-                                      slot_promo_gen, promo_gen, need);
+        const int s = pick_victim_lru(0, nhot, true, slot_cap, slot_g, last, protect,
+                                      slot_promo_gen, promo_gen, need,
+                                      keep_homeless, is_homeless);
         if (s < 0) return false;
         if ((size_t)s < protect.size()) protect[(size_t)s] = 1;
         if ((size_t)s < last.size()) last[(size_t)s] = clk++;

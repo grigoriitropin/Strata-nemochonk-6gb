@@ -1,11 +1,14 @@
 // ncx_pool_policy_test.cpp - CPU-only unit tests for the expert-pool policy (no CUDA, no model).
 #include "ncx_pool_policy.hpp"
+#include "ncx_prefill_clamp.hpp"
 #include "ncx_ram_budget.hpp"
+#include "../nc_sampling.hpp"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <vector>
 
 using namespace ncx::poolpolicy;
@@ -461,6 +464,296 @@ void test_promo_constants() {
     check(near_eq((float)prior_heat(0.06f), 1.5f), "prior threshold crossing");
 }
 
+void test_keep_homeless() {
+    // 1) pick_victim_lru with keep_homeless
+    const uint32_t K1 = 1000u, K2 = 2000u;
+    std::vector<uint32_t> cap = {K1, K1, K2, K1};
+    std::vector<int> slot_g = {10, 11, 12, -1};  // 10=homeless, 11=RAM, 12=RAM(larger), -1=free
+    auto is_homeless = [](int g) { return g == 10 || g == 13 || g == 20; };
+    std::vector<uint64_t> last = {1, 5, 2, 10};
+    std::vector<char> protect(4, 0);
+    std::vector<uint64_t> promo(4, 0);
+
+    // Without keep_homeless, oldest exact-size is slot 0 (homeless, last=1)
+    check(pick_victim_lru(0, 4, true, cap, slot_g, last, protect, promo, 1, K1, false, is_homeless) == 0,
+          "LRU keep_homeless=false picks oldest homeless");
+    // With keep_homeless, skips slot 0 (homeless) and picks slot 1 (RAM, last=5)
+    check(pick_victim_lru(0, 4, true, cap, slot_g, last, protect, promo, 1, K1, true, is_homeless) == 1,
+          "LRU keep_homeless=true skips homeless and picks RAM");
+    // Free slot with smaller last beats RAM even with keep_homeless=true
+    last[3] = 0;
+    check(pick_victim_lru(0, 4, true, cap, slot_g, last, protect, promo, 1, K1, true, is_homeless) == 3,
+          "LRU keep_homeless=true picks free slot with oldest last");
+    last[3] = 10;
+    // If all RAM/free slots are protected or promo-blocked, falls back to homeless slot 0
+    protect[1] = 1;
+    promo[3] = 7;
+    protect[2] = 1;
+    check(pick_victim_lru(0, 4, true, cap, slot_g, last, protect, promo, 7, K1, true, is_homeless) == 0,
+          "LRU keep_homeless=true falls back to homeless when no RAM/free victim");
+    // RAM in larger class preferred over homeless in exact class when keep_homeless=true
+    protect.assign(4, 0);
+    promo.assign(4, 0);
+    protect[1] = 1;
+    protect[3] = 1;
+    check(pick_victim_lru(0, 4, true, cap, slot_g, last, protect, promo, 1, K1, true, is_homeless) == 2,
+          "LRU keep_homeless=true prefers larger RAM slot over exact homeless slot");
+
+    // 2) pick_victim_heat with keep_homeless
+    std::vector<uint32_t> hcap = {K1, K1, K1};
+    std::vector<int> hslot_g = {10, 11, 14};  // 10=homeless, 11=RAM, 14=RAM
+    std::vector<uint64_t> hlast = {1, 2, 3};
+    std::vector<char> hprot(3, 0);
+    std::vector<uint64_t> hpromo(3, 0);
+    std::vector<float> heat(30, 1.0f);
+    heat[10] = 0.1f;  // homeless coldest
+    heat[11] = 2.0f;  // RAM colder
+    heat[14] = 5.0f;  // RAM hotter
+    std::vector<uint32_t> bytes(30, K1);
+    auto bytes_of = [&](size_t g) { return bytes[g]; };
+
+    check(pick_victim_heat(3, hcap, hslot_g, hlast, hprot, hpromo, 1, heat, bytes_of, K1, false, is_homeless) == 0,
+          "heat keep_homeless=false picks coldest homeless");
+    check(pick_victim_heat(3, hcap, hslot_g, hlast, hprot, hpromo, 1, heat, bytes_of, K1, true, is_homeless) == 1,
+          "heat keep_homeless=true skips homeless and picks colder RAM");
+    // Free slot always wins (-1.0 score)
+    hslot_g[2] = -1;
+    check(pick_victim_heat(3, hcap, hslot_g, hlast, hprot, hpromo, 1, heat, bytes_of, K1, true, is_homeless) == 2,
+          "heat keep_homeless=true picks free slot");
+    hslot_g[2] = 14;
+    // Fallback when all RAM slots are protected
+    hprot[1] = 1;
+    hprot[2] = 1;
+    check(pick_victim_heat(3, hcap, hslot_g, hlast, hprot, hpromo, 1, heat, bytes_of, K1, true, is_homeless) == 0,
+          "heat keep_homeless=true falls back to homeless when RAM protected");
+
+    // 3) plan_async_promos with keep_homeless
+    std::vector<int> res(30, -1);
+    res[10] = 0; res[11] = 1; res[14] = 2;
+    std::vector<uint8_t> mh(30, 0);
+    // Candidate local 0 -> global 20+0 = 20, heat = 3.0 (beats homeless 0.1 and RAM 2.0, loses to RAM 5.0)
+    heat[20] = 3.0f;
+    {
+        std::vector<char> p(3, 0);
+        auto pl = plan_async_promos({0}, 20, 1, 3, res, heat, mh, bytes_of,
+                                    hcap, hslot_g, hlast, p, hpromo, 1, kAdmitMargin, false, is_homeless);
+        check(pl.items.size() == 1 && pl.items[0].slot == 0, "promo keep_homeless=false evicts homeless");
+    }
+    {
+        std::vector<char> p(3, 0);
+        auto pl = plan_async_promos({0}, 20, 1, 3, res, heat, mh, bytes_of,
+                                    hcap, hslot_g, hlast, p, hpromo, 1, kAdmitMargin, true, is_homeless);
+        check(pl.items.size() == 1 && pl.items[0].slot == 1, "promo keep_homeless=true evicts RAM instead of homeless");
+    }
+    {
+        // Candidate heat 1.5 beats homeless (0.1) but not RAM (2.0): keep_homeless=true skips via margin
+        heat[20] = 1.5f;
+        std::vector<char> p(3, 0);
+        auto pl = plan_async_promos({0}, 20, 1, 3, res, heat, mh, bytes_of,
+                                    hcap, hslot_g, hlast, p, hpromo, 1, kAdmitMargin, true, is_homeless);
+        check(pl.items.empty() && pl.skipped_margin == 1,
+              "promo keep_homeless=true protects homeless from colder-than-RAM candidate");
+        // If all RAM slots are protected, falls back to homeless slot 0 and succeeds
+        p[1] = 1; p[2] = 1;
+        auto pl_fb = plan_async_promos({0}, 20, 1, 3, res, heat, mh, bytes_of,
+                                       hcap, hslot_g, hlast, p, hpromo, 1, kAdmitMargin, true, is_homeless);
+        check(pl_fb.items.size() == 1 && pl_fb.items[0].slot == 0,
+              "promo keep_homeless=true falls back to homeless when RAM protected");
+    }
+
+    // 4) simulate_hot_fits with keep_homeless
+    // Slots: 0=homeless(0.1), 1=RAM(2.0), 2=RAM(5.0). Miss local 0 -> global 21 (heat 1.5).
+    heat[21] = 1.5f;
+    {
+        std::vector<char> p(3, 0);
+        p[1] = 1; p[2] = 1;  // all RAM protected, only homeless left
+        check(simulate_hot_fits({1}, 20, 3, 0, hcap, hslot_g, hlast, 10, heat, bytes_of,
+                                p, hpromo, 1, true, true, is_homeless),
+              "simulate_hot_fits pool_heat keep_homeless=true falls back to homeless");
+        check(simulate_hot_fits({1}, 20, 3, 0, hcap, hslot_g, hlast, 10, heat, bytes_of,
+                                p, hpromo, 1, false, true, is_homeless),
+              "simulate_hot_fits LRU keep_homeless=true falls back to homeless");
+        // With RAM unprotected and tmp_capacity=0, both RAM slots can absorb 2 misses without touching homeless
+        p.assign(3, 0);
+        check(simulate_hot_fits({1, 2}, 20, 3, 0, hcap, hslot_g, hlast, 10, heat, bytes_of,
+                                p, hpromo, 1, true, true, is_homeless),
+              "simulate_hot_fits keep_homeless=true fits in RAM/fallback");
+    }
+}
+
+void test_victim_lru_differential() {
+    auto is_homeless = [](int g) { return (g % 5) == 0; };
+
+    // Edge cases: empty, single slot, ties on last, multiple size classes, protect, promo_gen, keep_homeless
+    {
+        VictimLru vlru;
+        std::vector<uint32_t> empty_cap;
+        std::vector<int> empty_g;
+        std::vector<uint64_t> empty_last, empty_promo;
+        std::vector<char> empty_prot;
+        vlru.rebuild(0, empty_cap, empty_g, empty_last, is_homeless);
+        check(!vlru.ready && vlru.pick_victim(empty_last, empty_prot, empty_promo, 1, 100, false) == -1,
+              "VictimLru empty returns -1");
+    }
+    {
+        const uint32_t K1 = 1000u, K2 = 2000u, K3 = 3000u;
+        std::vector<uint32_t> cap = {K2, K1, K3, K1, K2, K3};
+        std::vector<int> slot_g = {0, -1, 5, 1, 2, -1};  // 0,5 homeless; 1,2 RAM; -1 free
+        std::vector<uint64_t> last = {5, 5, 5, 5, 5, 5};  // all tied at last=5
+        std::vector<char> prot(6, 0);
+        std::vector<uint64_t> promo(6, 0);
+        VictimLru vlru;
+        vlru.rebuild(6, cap, slot_g, last, is_homeless);
+        for (uint32_t need : {500u, K1, 1500u, K2, 2500u, K3, K3 + 1}) {
+            for (bool kh : {false, true}) {
+                const int ref = pick_victim_lru(0, 6, true, cap, slot_g, last, prot, promo, 1, need, kh, is_homeless);
+                const int fast = vlru.pick_victim(last, prot, promo, 1, need, kh);
+                check(fast == ref, "VictimLru tie-breaking matches linear pick_victim_lru");
+            }
+        }
+        // Protect slot 1 (free K1) and slot 3 (RAM K1): need=K1 has no K1 left, falls back to K2/K3
+        prot[1] = 1;
+        prot[3] = 1;
+        for (bool kh : {false, true}) {
+            const int ref = pick_victim_lru(0, 6, true, cap, slot_g, last, prot, promo, 1, K1, kh, is_homeless);
+            const int fast = vlru.pick_victim(last, prot, promo, 1, K1, kh);
+            check(fast == ref, "VictimLru protected exact class fallback matches linear");
+        }
+    }
+
+    // Randomized differential test across 800 mixed operations (hits, evictions, free slots,
+    // multiple size classes, protect, promo_gen, keep_homeless=true/false, shrink/restore rebuilds).
+    std::mt19937_64 rng(0x9E3779B97F4A7C15ULL);
+    const uint32_t classes[4] = {1680u, 2208u, 2720u, 3264u};
+    const int N_SLOTS = 48;
+    std::vector<uint32_t> slot_cap(N_SLOTS);
+    std::vector<int> slot_g(N_SLOTS, -1);
+    std::vector<uint64_t> last(N_SLOTS, 0);
+    std::vector<uint64_t> promo(N_SLOTS, 0);
+    std::vector<char> protect(N_SLOTS, 0);
+    uint64_t clk = 1;
+    uint64_t cur_promo_gen = 1;
+    int nhot_active = N_SLOTS;
+
+    for (int s = 0; s < N_SLOTS; ++s) {
+        slot_cap[(size_t)s] = classes[rng() % 4];
+        slot_g[(size_t)s] = (rng() % 6 == 0) ? -1 : (int)(rng() % 60);
+        last[(size_t)s] = (rng() % 5 == 0) ? 0 : (clk++);
+    }
+
+    VictimLru vlru;
+    vlru.rebuild(nhot_active, slot_cap, slot_g, last, is_homeless);
+
+    for (int step = 0; step < 800; ++step) {
+        const int op = (int)(rng() % 100);
+        if (op < 35) {
+            // Hit an active slot
+            const int s = (int)(rng() % (uint64_t)nhot_active);
+            if (slot_g[(size_t)s] < 0) slot_g[(size_t)s] = (int)(rng() % 60);
+            last[(size_t)s] = clk++;
+            vlru.touch(s, slot_g[(size_t)s], is_homeless);
+        } else if (op < 80) {
+            // Evict & replace
+            const uint32_t need = (rng() % 5 == 0) ? (classes[rng() % 4] - 100u) : classes[rng() % 4];
+            const bool kh = (rng() & 1) != 0;
+            const int ref = pick_victim_lru(0, nhot_active, true, slot_cap, slot_g, last,
+                                            protect, promo, cur_promo_gen, need, kh, is_homeless);
+            const int fast = vlru.pick_victim(last, protect, promo, cur_promo_gen, need, kh);
+            check(fast == ref, "VictimLru differential evict match");
+            if (fast >= 0) {
+                const int new_g = (rng() % 8 == 0) ? -1 : (int)(rng() % 60);
+                slot_g[(size_t)fast] = new_g;
+                last[(size_t)fast] = clk++;
+                vlru.touch(fast, new_g, is_homeless);
+                if (rng() % 3 == 0) promo[(size_t)fast] = cur_promo_gen;
+                if (rng() % 4 == 0) protect[(size_t)fast] = 1;
+            }
+        } else if (op < 90) {
+            // Toggle protections / advance generation
+            ++cur_promo_gen;
+            for (int s = 0; s < N_SLOTS; ++s) {
+                protect[(size_t)s] = (rng() % 6 == 0) ? 1 : 0;
+            }
+        } else {
+            // Elastic shrink / restore + rebuild (also tests shared-last ties)
+            nhot_active = 12 + (int)(rng() % (uint64_t)(N_SLOTS - 11));
+            if (rng() % 3 == 0) {
+                for (int s = 0; s < nhot_active; ++s) {
+                    if (rng() % 4 == 0) last[(size_t)s] = clk;
+                }
+                ++clk;
+            }
+            vlru.rebuild(nhot_active, slot_cap, slot_g, last, is_homeless);
+        }
+        // Periodic full matrix check across all size classes and keep_homeless values
+        if ((step & 15) == 0) {
+            for (uint32_t c : classes) {
+                for (bool kh : {false, true}) {
+                    const int ref = pick_victim_lru(0, nhot_active, true, slot_cap, slot_g, last,
+                                                    protect, promo, cur_promo_gen, c, kh, is_homeless);
+                    const int fast = vlru.pick_victim(last, protect, promo, cur_promo_gen, c, kh);
+                    check(fast == ref, "VictimLru periodic matrix check");
+                }
+            }
+            // Oversized request must return -1
+            check(vlru.pick_victim(last, protect, promo, cur_promo_gen, 99999u, false) == -1,
+                  "VictimLru oversized returns -1");
+            check(vlru.pick_victim(last, protect, promo, cur_promo_gen, 99999u, true) == -1,
+                  "VictimLru oversized keep_homeless returns -1");
+        }
+    }
+}
+
+void test_ncx_prefill_clamp_11238() {
+    check(ncx::clamp_prefill_tmax(512, 256) == 256, "clamp_prefill_tmax 512->256");
+    check(ncx::clamp_prefill_tmax(1024, 256) == 256, "clamp_prefill_tmax 1024->256");
+    check(ncx::clamp_prefill_tmax(128, 256) == 128, "clamp_prefill_tmax 128 stays 128");
+    check(ncx::clamp_prefill_tmax(0, 256) == 256, "clamp_prefill_tmax 0->256");
+    check(ncx::clamp_prefill_tmax(-1, 256) == 256, "clamp_prefill_tmax -1->256");
+    check(ncx::clamp_prefill_tmax(5, 0) == 1, "clamp_prefill_tmax floors engine_tmax at 1");
+
+    const int lens[] = {19, 62, 256, 282, 371, 512, 720, 4096, 4099, 35022};
+    for (int n : lens) {
+        int o = 0;
+        const int pre_tail = (n >= 20) ? (n - 2) : -1;
+        while (o < n) {
+            const int T = ncx::next_serve_prefill_chunk(o, n, pre_tail, 512, 256, false, 0, 256);
+            check(T >= 1 && T <= 256 && o + T <= n, "cold clamped chunk within [1, 256]");
+            o += T;
+        }
+        check(o == n, "cold clamped prefill reaches exact end");
+    }
+
+    // Borrowed pool active (pp_on=true, pp_cap=1024): allows chunks up to 1024 and avoids T <= 8 mid-prefill
+    {
+        int o = 0;
+        const int n = 4100;
+        while (o < n) {
+            const int T = ncx::next_serve_prefill_chunk(o, n, -1, 1024, 256, true, 1024, 256);
+            check(T >= 1 && T <= 1024 && o + T <= n, "borrowed pool chunk within [1, 1024]");
+            o += T;
+        }
+        check(o == n, "borrowed pool prefill reaches exact end");
+    }
+    // Mid-prefill 4096 boundary with remaining <= 8 before 4096 bumps to 9 when pp_on && eff_ppc > base_tmax
+    check(ncx::next_serve_prefill_chunk(4090, 5000, -1, 1024, 256, true, 1024, 256) == 9,
+          "borrowed pool avoids <=8 mid-prefill chunk");
+    // Does not bump past pre_tail
+    check(ncx::next_serve_prefill_chunk(4090, 5000, 4096, 1024, 256, true, 1024, 256) == 6,
+          "borrowed pool respects pre_tail boundary");
+    // Empty remainder returns 0
+    check(ncx::next_serve_prefill_chunk(100, 100, -1, 256, 256, false, 0, 256) == 0,
+          "empty remainder returns 0");
+}
+
+void test_random_default_seed() {
+    std::vector<uint64_t> seeds(64);
+    for (uint64_t& s : seeds) s = strata::nemochonk::nc_random_seed();
+    std::sort(seeds.begin(), seeds.end());
+    const size_t uniq = (size_t)(std::unique(seeds.begin(), seeds.end()) - seeds.begin());
+    check(uniq == seeds.size(), "nc_random_seed draws 64 distinct seeds");
+}
+
 }  // namespace
 
 int main() {
@@ -476,6 +769,10 @@ int main() {
     test_hot_fits_and_shortage();
     test_promo_constants();
     test_prefill_cpu_plan();
+    test_keep_homeless();
+    test_victim_lru_differential();
+    test_ncx_prefill_clamp_11238();
+    test_random_default_seed();
     if (g_fails) {
         std::fprintf(stderr, "FAIL: ncx_pool_policy_test (%d failures)\n", g_fails);
         return 1;

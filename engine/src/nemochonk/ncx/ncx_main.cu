@@ -14,9 +14,11 @@
 //   ncx dumptaps --model PACK --ids ... --taps DIR    streams after every block (first 24 tokens), float32
 #include "nc_kernels.cuh"
 #include "nc_cpu_mxfp4.hpp"
+#include "nc_sampling.hpp"
 #include "ncx_arch.hpp"
 #include "ncx_cpu_expert.hpp"
 #include "ncx_pool_policy.hpp"
+#include "ncx_prefill_clamp.hpp"
 #include "ncx_ram_budget.hpp"
 #include "ncx_bench_json.hpp"
 #include "ncx_kernels.hpp"
@@ -1515,6 +1517,8 @@ struct Engine {
     cudaStream_t st3 = nullptr;  // sp-mega: third stream of a decode window: the latent down projection runs beside the router gate + top-k
     cudaEvent_t ev_da = nullptr, ev_db = nullptr;
     cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
+    cudaEvent_t ev_emb_done = nullptr;
+    bool emb_inflight = false;
     cublasHandle_t cb = nullptr;
     std::vector<Layer> L;
     QLin lm_head;
@@ -1534,6 +1538,17 @@ struct Engine {
     static constexpr TierHome HOME_PACK = TierHome::Pack;
     TierHome source_home(int g) const {
         return ncx::rambudget::expert_home(g, tier.pin_off, tier.pageable_off);
+    }
+    bool is_homeless(int g) const {
+        return source_home(g) == HOME_PACK;
+    }
+    bool keep_homeless = false;  // avoid evicting VRAM-only (HOME_PACK) experts while RAM-backed victims exist (#10665)
+    ncx::poolpolicy::VictimLru vlru;  // O(1) bucketed LRU for hot-region victim selection (P22)
+    void vlru_rebuild() {
+        vlru.rebuild(tier.nhot, tier.slot_cap, tier.slot_g, tier.last, [&](int g) { return is_homeless(g); });
+    }
+    void vlru_touch(int s, int g) {
+        vlru.touch(s, g, [&](int gx) { return is_homeless(gx); });
     }
     double vram_cap_gib = 0;        // 0 = whole GPU
     double ram_gib = -1;            // total host RAM budget (experts + KV offload/park/checkpoints/embeddings/CPU); <0 = auto avail-reserve
@@ -2749,8 +2764,10 @@ struct Engine {
     }
 
     void embed_rows(const int* ids, int T, cudaEvent_t h2d_done = nullptr) {
+        if (emb_inflight && ev_emb_done) { CK(cudaEventSynchronize(ev_emb_done)); emb_inflight = false; }
         for (int t = 0; t < T; ++t) std::memcpy(h_emb_raw + (size_t)t * emb_row_bytes, emb_host.data() + (size_t)ids[t] * emb_row_bytes, emb_row_bytes);
         CK(cudaMemcpyAsync(d_emb_raw, h_emb_raw, (size_t)T * emb_row_bytes, cudaMemcpyHostToDevice, st));
+        if (ev_emb_done) { CK(cudaEventRecord(ev_emb_done, st)); emb_inflight = true; }
         if (h2d_done) CK(cudaEventRecord(h2d_done, st));  // the pinned staging may be rewritten after this copy
         ncx::launch_decode_bf16(embed_t->code, d_emb_raw, T, H, embed_t->fwht, d_e8p, d_emb, st);
     }
@@ -2840,6 +2857,7 @@ struct Engine {
     bool load(const std::string& path, int ctx, int tmax);
     void setup_experts();
     bool shrink_expert_pool_for_kv(size_t need_bytes);
+    bool ensure_elastic_kv_for(int upto);
     bool restore_expert_pool_from_kv();
     void rebuild_pool_tables();
     void run_moe_pool(Layer& l, int T, int phase = 0);  // phase 0: all at once; 1: request the router ids, 3: classify + start the copies, 2: finish (decode copy overlap)
@@ -3946,6 +3964,7 @@ bool Engine::init_runtime(std::string& err) {
     if (const char* v = std::getenv("NCX_PF_MIN_MB")) pf_min = (size_t)std::atoi(v) << 20;
     if (const char* v = std::getenv("NCX_PF_MODE")) { pf_mode = std::atoi(v); pf_env_mode = true; }
     CK(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&ev_emb_done, cudaEventDisableTiming));
     if (cublasCreate(&cb) != CUBLAS_STATUS_SUCCESS) { err = "cublasCreate failed"; return false; }
     if (cublasSetStream(cb, st) != CUBLAS_STATUS_SUCCESS) { err = "cublasSetStream failed"; return false; }
     CK(cudaMalloc(&d_cublas_ws, 32u << 20));
@@ -4483,7 +4502,39 @@ bool Engine::shrink_expert_pool_for_kv(size_t need_bytes) {
     bytes_experts = keep_bytes;
     pool_kv_borrowed += release;
     rebuild_pool_tables();
+    vlru_rebuild();
     std::fprintf(stderr, "[kv] expert pool shrunk by %.2f MiB: %.2f GiB, %d hot + %d scratch slots\n", release / 1048576.0, keep_bytes / 1073741824.0, nh_keep, nscratch_new);
+    return true;
+}
+
+bool Engine::ensure_elastic_kv_for(int upto) {
+    if (!kv_elastic) return true;
+    const size_t need_toks = (size_t)std::max(0, upto);
+    const size_t grow = kv_arena.growth_bytes(need_toks);
+    // The initial mapping (kv_elastic_baseline) is reserved in the pool budget; only physical growth beyond
+    // that baseline is borrowed from the VMM-backed pool tail.
+    const size_t mapped_target = kv_arena.mapped_bytes() + grow;
+    const size_t want_borrowed = mapped_target > kv_elastic_baseline ? mapped_target - (size_t)kv_elastic_baseline : 0;
+    if (want_borrowed > pool_kv_borrowed) {
+        const size_t extra = want_borrowed - pool_kv_borrowed;
+        if (!shrink_expert_pool_for_kv(extra)) {
+            std::fprintf(stderr, "[ncx] elastic KV: cannot free %.2f MiB from the expert pool for growth to %zu tokens\n",
+                         extra / 1048576.0, need_toks);
+            return false;
+        }
+    }
+    if (!kv_arena.ensure(need_toks)) {
+        std::fprintf(stderr, "[ncx] elastic KV: out of memory growing to %zu tokens\n", need_toks);
+        return false;
+    }
+    const size_t m = kv_arena.mapped_bytes();
+    if (m >= kv_logged + (128ull << 20) || (kv_logged == 0 && m > 0)) {  // one line per 128 MiB of growth
+        kv_logged = m;
+        size_t fb = 0, tb = 0;
+        ncx_mem_info(&fb, &tb);
+        std::fprintf(stderr, "[kv] pos %zu: mapped %.3f GiB of %.2f GiB reserved; device used %.2f GiB\n",
+                     need_toks, m / 1073741824.0, kv_arena.reserved_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
+    }
     return true;
 }
 
@@ -4533,6 +4584,7 @@ bool Engine::restore_expert_pool_from_kv() {
     bytes_experts = pool_base_bytes;
     pool_kv_borrowed = 0;
     rebuild_pool_tables();
+    vlru_rebuild();
     std::fprintf(stderr, "[kv] expert pool restored to %.2f GiB, %d hot + %d scratch slots\n", pool_base_bytes / 1073741824.0, pool_base_nhot, pool_base_nscratch);
     return true;
 }
@@ -5087,8 +5139,22 @@ void Engine::setup_experts() {
         }
     }
     // seed the hot slots (everything but the scratch region) in descending prior order
+    {
+        const char* kh = std::getenv("NCX_KEEP_HOMELESS");
+        keep_homeless = kh ? (std::atoi(kh) != 0)
+                           : (!peer && (tier.pin_bytes + tier.pageable_bytes < bank_total) && tier.nhot > 64);
+    }
     const int hot_slots = tier.nhot;
-    for (int s = 0; s < hot_slots && s < (int)order.size(); ++s) fetch_expert(order[(size_t)s], s), tier.res[(size_t)order[(size_t)s]] = s, tier.slot_g[(size_t)s] = order[(size_t)s], tier.last[(size_t)s] = 1;
+    const int n_seed = std::min(hot_slots, (int)order.size());
+    for (int s = 0; s < n_seed; ++s) {
+        fetch_expert(order[(size_t)s], s);
+        tier.res[(size_t)order[(size_t)s]] = s;
+        tier.slot_g[(size_t)s] = order[(size_t)s];
+        // P13: rank-ordered seed age so coldest seeded slots are evicted first instead of tying with slot 0 (hottest).
+        tier.last[(size_t)s] = (uint64_t)(n_seed - s);
+    }
+    if (tier.clock <= (uint64_t)n_seed + 1) tier.clock = (uint64_t)n_seed + 2;
+    vlru_rebuild();
     CK(cudaStreamSynchronize(st));
     tier.startup_pack_accesses = tier.ssd_reads;
     tier.startup_pack_bytes = tier.pack_bytes;
@@ -5152,6 +5218,7 @@ int Engine::super_alloc(int S, int T) {
         const int g = tier.slot_g[(size_t)s];
         if (g >= 0) { super_ev.push_back({s, g, tier.last[(size_t)s]}); tier.res[(size_t)g] = -1; tier.slot_g[(size_t)s] = -1; }
     }
+    vlru_rebuild();
     uint8_t* base = tier.d_pool + start;
     size_t o = 0;
     auto take = [&](size_t b) -> uint8_t* { uint8_t* p = base + o; o += b; return p; };
@@ -5271,6 +5338,7 @@ void Engine::super_free() {
     }
     if (!batch_g.empty()) fetch_experts_batch_pinned(batch_g.data(), (int)batch_g.size(), batch_slots.data(), stc);
     std::fill(tab_dirty.begin(), tab_dirty.end(), 1);
+    vlru_rebuild();
     CK(cudaEventRecord(ev_copy, stc));
     CK(cudaStreamWaitEvent(st, ev_copy, 0));
     const size_t restored = super_ev.size();
@@ -5280,6 +5348,7 @@ void Engine::super_free() {
 
 int Engine::pp_begin(int n_tokens, int tmax, int max_forward_tokens) {
     if (pp_on || super_S) return pp_T;
+    tmax = ncx::clamp_prefill_tmax(tmax, Tmax);
     if (qcheck) return tmax;  // diagnostic shadow buffers are sized for Tmax
     if (kv_elastic && kv_arena.growth_bytes((size_t)max_ctx) > 0) return tmax;  // elastic KV growth claims pool tail granules; no borrowed arena while it can grow
     // Layer-major multi-chunk prefill: choose the largest S whose chunk state fits the borrowed tail of
@@ -5329,6 +5398,7 @@ int Engine::pp_begin(int n_tokens, int tmax, int max_forward_tokens) {
         const int g = tier.slot_g[(size_t)s];
         if (g >= 0) { pp_ev.push_back({s, g, tier.last[(size_t)s]}); tier.res[(size_t)g] = -1; tier.slot_g[(size_t)s] = -1; }
     }
+    vlru_rebuild();
     pp_evicted = tier.nhot - k;
     pp_old_nslots = tier.nslots;
     pp_old_nscratch = tier.nscratch;
@@ -5402,6 +5472,7 @@ void Engine::pp_end() {
     if (!batch_g.empty()) fetch_experts_batch_pinned(batch_g.data(), (int)batch_g.size(), batch_slots.data(), stc);
     tier.fetch_bytes = fb;
     std::fill(tab_dirty.begin(), tab_dirty.end(), 1);
+    vlru_rebuild();
     CK(cudaEventRecord(ev_copy, stc));
     CK(cudaStreamWaitEvent(st, ev_copy, 0));  // everything queued on the compute stream from here on sees the restored slots
     pp_t_end = now_s();
@@ -5752,10 +5823,15 @@ void Engine::fetch_prefill_readahead(const int* experts, int count, int base_g, 
 
 // least recently used slot that is not protected (hot region only unless allow_scratch)
 int Engine::pick_victim(const std::vector<char>& protect, bool hot_region, uint32_t need) {
+    static const bool fast_lru = !std::getenv("NCX_FAST_LRU") || std::atoi(std::getenv("NCX_FAST_LRU")) != 0;
+    if (fast_lru && hot_region && vlru.ready && vlru.nhot_cap == tier.nhot) {
+        return vlru.pick_victim(tier.last, protect, slot_promo_gen, promo_gen, need, keep_homeless);
+    }
     const int lo = hot_region ? 0 : tier.nhot;
     const int hi = hot_region ? tier.nhot : tier.nslots;
-    return ncx::poolpolicy::pick_victim_lru(lo, hi, hot_region, tier.slot_cap, tier.last, protect,
-                                            slot_promo_gen, promo_gen, need);
+    return ncx::poolpolicy::pick_victim_lru(lo, hi, hot_region, tier.slot_cap, tier.slot_g, tier.last, protect,
+                                            slot_promo_gen, promo_gen, need, hot_region && keep_homeless,
+                                            [&](int g) { return is_homeless(g); });
 }
 
 // Heat-density victim selection: lowest heat/bytes among unprotected hot slots, exact-size first,
@@ -5763,7 +5839,8 @@ int Engine::pick_victim(const std::vector<char>& protect, bool hot_region, uint3
 int Engine::pick_victim_heat(const std::vector<char>& protect, uint32_t need) {
     return ncx::poolpolicy::pick_victim_heat(
         tier.nhot, tier.slot_cap, tier.slot_g, tier.last, protect, slot_promo_gen, promo_gen,
-        tier.heat, [&](size_t g) { return gpu_slab_bytes(pack.experts[g]); }, need);
+        tier.heat, [&](size_t g) { return gpu_slab_bytes(pack.experts[g]); }, need,
+        keep_homeless, [&](int g) { return is_homeless(g); });
 }
 
 void Engine::wait_promo_for_layer(int layer) {
@@ -5798,7 +5875,7 @@ void Engine::enqueue_async_promos(Layer& l, const std::vector<int>& candidates, 
     const auto plan = ncx::poolpolicy::plan_async_promos(
         candidates, base_g, promo_budget, tier.nhot, tier.res, tier.heat, tier.miss_heat,
         [&](size_t g) { return gpu_slab_bytes(pack.experts[g]); }, tier.slot_cap, tier.slot_g, tier.last,
-        protect, slot_promo_gen, promo_gen, admit_margin);
+        protect, slot_promo_gen, promo_gen, admit_margin, keep_homeless, [&](int g) { return is_homeless(g); });
     tier.promo_skip_heat += (uint64_t)plan.skipped_heat;
     tier.promo_skip_margin += (uint64_t)plan.skipped_margin;
     tier.promo_skip_noslot += (uint64_t)plan.skipped_no_slot;
@@ -5829,6 +5906,7 @@ void Engine::enqueue_async_promos(Layer& l, const std::vector<int>& candidates, 
         tier.res[(size_t)g] = s;
         tier.slot_g[(size_t)s] = g;
         tier.last[(size_t)s] = tier.clock++;
+        vlru_touch(s, g);
         tier.miss_heat[(size_t)g] = 0;
         tab_dirty[(size_t)l.moe_slot] = 1;
         tier.promo_bytes += pack.experts[(size_t)g].bytes;
@@ -6128,7 +6206,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         return ncx::poolpolicy::simulate_hot_fits(
             miss, base_g, tier.nhot, tier.nslots - tier.nhot, tier.slot_cap, tier.slot_g,
             tier.last, tier.clock, tier.heat,
-            [&](size_t g) { return gpu_slab_bytes(pack.experts[g]); }, prot, slot_promo_gen, promo_gen, pool_heat);
+            [&](size_t g) { return gpu_slab_bytes(pack.experts[g]); }, prot, slot_promo_gen, promo_gen, pool_heat,
+            keep_homeless, [&](int g) { return is_homeless(g); });
     };
     bool missed_scratch = false;
     auto run_group = [&](const std::vector<int>& experts) { pool_group(experts, by_e, base_g, T); };
@@ -6171,7 +6250,13 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
 #endif
     // resident experts first: no copies
     if (!resident.empty()) {
-        for (int e : resident) { tier.last[(size_t)tier.res[(size_t)(base_g + e)]] = tier.clock++; ++tier.hits; }
+        for (int e : resident) {
+            const int g = base_g + e;
+            const int rs = tier.res[(size_t)g];
+            tier.last[(size_t)rs] = tier.clock++;
+            vlru_touch(rs, g);
+            ++tier.hits;
+        }
         if (pp.early) {}  // already running (early launch)
         else if (phase == 3 && pool_fuse && decode_like) pp.res_list = resident;  // launched together with the promoted misses in phase 2 (one launch pair, no idle wait for the copies)
         else run_group(resident);
@@ -6305,6 +6390,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             tab_dirty[(size_t)l.moe_slot] = 1;
             tier.slot_g[(size_t)s] = g;
             tier.last[(size_t)s] = tier.clock++;
+            vlru_touch(s, g);
             ++tier.misses;
             pp.grp.push_back(e);
         }
@@ -6427,6 +6513,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             if (hot) tab_dirty[(size_t)l.moe_slot] = 1;
             tier.slot_g[(size_t)s] = g;
             tier.last[(size_t)s] = tier.clock++;
+            if (hot) vlru_touch(s, g);
             ++tier.misses;
             if (!hot) ++tier.scratch_fetch;
             grp.push_back(e);
@@ -6593,7 +6680,13 @@ void Engine::run_moe_super(Layer& l, int S, const int* chunk_T) {
         std::vector<int> res_c;
         for (int e : resident) if (!by[(size_t)c][(size_t)e].empty()) res_c.push_back(e);
         if (res_c.empty()) continue;
-        for (int e : res_c) { ++tier.hits; tier.last[(size_t)tier.res[(size_t)(base_g + e)]] = tier.clock++; }
+        for (int e : res_c) {
+            const int g = base_g + e;
+            const int rs = tier.res[(size_t)g];
+            ++tier.hits;
+            tier.last[(size_t)rs] = tier.clock++;
+            vlru_touch(rs, g);
+        }
         set_chunk(c);
         pool_group(res_c, by[(size_t)c], base_g, chunk_T[c]);
     }
@@ -7414,7 +7507,12 @@ void Engine::forward(const int* ids, int T) {
     if ((pp_on || super_S) && T <= 8) pp_end();  // decode steps / short batches run on the captured graphs of the small scratch
     last_forward_cancelled = false;
     ++promo_gen;
-    if (T > ((pp_on || super_S) ? Tcap : Tmax) || pos + T > max_ctx) { std::fprintf(stderr, "forward: T=%d pos=%d exceeds limits\n", T, pos); std::exit(4); }
+    if (T > ((pp_on || super_S) ? Tcap : Tmax) || pos + T > max_ctx) {
+        std::fprintf(stderr, "forward: T=%d pos=%d exceeds limits (pp_on=%d super_S=%d Tcap=%d Tmax=%d max_ctx=%d)\n",
+                     T, pos, pp_on ? 1 : 0, super_S, Tcap, Tmax, max_ctx);
+        std::fflush(stderr);
+        std::exit(4);
+    }
     prof_active = prof;
     prof_full_frame = (T > 8);  // keep aligned with decode_like (T <= 8): T=8 may issue async promotions
     if (prof_active) prof_begin();
@@ -7423,30 +7521,7 @@ void Engine::forward(const int* ids, int T) {
     const double th_fwd0 = fwd_time ? now_s() : 0.0;
     static cudaEvent_t ea = nullptr, eb = nullptr;
     if (fwd_time && T == 1) { if (!ea) { cudaEventCreate(&ea); cudaEventCreate(&eb); } cudaEventRecord(ea, st); }
-    if (kv_elastic) {
-        const size_t upto = (size_t)(pos + T);
-        const size_t grow = kv_arena.growth_bytes(upto);
-        // The initial mapping (kv_elastic_baseline) is reserved in the pool budget; only physical growth beyond
-        // that baseline is borrowed from the VMM-backed pool tail.
-        const size_t mapped_target = kv_arena.mapped_bytes() + grow;
-        const size_t want_borrowed = mapped_target > kv_elastic_baseline ? mapped_target - (size_t)kv_elastic_baseline : 0;
-        if (want_borrowed > pool_kv_borrowed) {
-            const size_t extra = want_borrowed - pool_kv_borrowed;
-            if (!shrink_expert_pool_for_kv(extra)) {
-                std::fprintf(stderr, "elastic KV: cannot free %.2f MiB from the expert pool for growth to %zu tokens\n", extra / 1048576.0, upto);
-                std::exit(5);
-            }
-        }
-        if (!kv_arena.ensure(upto)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + T); std::exit(5); }
-        const size_t m = kv_arena.mapped_bytes();
-        if (m >= kv_logged + (128ull << 20) || (kv_logged == 0 && m > 0)) {  // one line per 128 MiB of growth
-            kv_logged = m;
-            size_t fb = 0, tb = 0;
-            ncx_mem_info(&fb, &tb);
-            std::fprintf(stderr, "[kv] pos %d: mapped %.3f GiB of %.2f GiB reserved; device used %.2f GiB\n", pos + T, m / 1073741824.0,
-                         kv_arena.reserved_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
-        }
-    }
+    if (kv_elastic && !ensure_elastic_kv_for(pos + T)) std::exit(5);
     err_mark("start");
     kv_ensure(pos + T);
     if (peer) peer->begin_token(T, CLAMP);  // direct mode: the peer card runs the whole step as one graph, handshakes by mailbox
@@ -8808,6 +8883,7 @@ int main(int argc, char** argv) {
     e.kv_stats_requested = (cmd == "bench");
     e.super_prefill = cmd == "bench" || cmd == "longctx" || cmd == "golden" || cmd == "run" || cmd == "dumptaps" || cmd == "gen" || cmd == "serve";
     if (!e.load(model, ctx, tmax)) return 1;
+    tmax = e.Tmax;  // propagate any tight-VRAM long-context Tmax clamp (#11238)
     if (cmd == "serve") {
         NcxServeOpts sopts;
         sopts.prefix_cache = prefix_cache_arg != 0;
@@ -9223,8 +9299,14 @@ int main(int argc, char** argv) {
         if (!deep_decode) {
             std::vector<int> ids;
             for (auto& v : j.arr[0].get("ids")->arr) ids.push_back((int)v.i64());
-            e.forward(ids.data(), (int)ids.size());
-            e.logits((int)ids.size() - 1, 1);
+            const int n = (int)ids.size();
+            const int ppc = e.pp_begin(n, e.Tmax);
+            for (int o = 0; o < n; o += ppc) {
+                const int T = std::min(ppc, n - o);
+                e.forward(ids.data() + o, T);
+                if (o + T == n) e.logits(T - 1, 1);
+            }
+            e.pp_end();
             CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
         }
         int last = (int)(std::max_element(row.begin(), row.end()) - row.begin());

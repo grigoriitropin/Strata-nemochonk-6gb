@@ -6,6 +6,7 @@
 #include "nc_kernels.cuh"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
+#include "ncx/ncx_prefill_clamp.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1514,7 +1515,30 @@ static bool test_elastic_vmm() {
         return false;
     }
     bool pass = (exp_r.mapped_prefix() == 3 && kv_r.mapped_prefix() == 1);
-    std::printf("[%s] Elastic CUDA VMM (dev=%d, gran=%llu MiB): borrow 2 chunks & return 1 OK\n",
+    // Reserve-floor borrowing check (#10711): when reserve >= free VRAM, borrowing from exp_r must
+    // take chunks from exp_r instead of consuming fresh VRAM.
+    size_t fb0 = 0, tb0 = 0;
+    cudaMemGetInfo(&fb0, &tb0);
+    const size_t tight_reserve = fb0 + 4 * gran;
+    int borrowed_for_reserve = 0;
+    auto reserve_take = [&]() -> uint64_t {
+        size_t fb = 0, tb = 0;
+        if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb < tight_reserve + gran) {
+            int64_t m = exp_r.mapped_prefix();
+            if (m > 0) {
+                ++borrowed_for_reserve;
+                return exp_r.unmap(m - 1);
+            }
+        }
+        return nc_vmm_chunk_new(dev, gran);
+    };
+    if (!kv_r.map_range(1, 3, reserve_take) || borrowed_for_reserve != 2 ||
+        exp_r.mapped_prefix() != 1 || kv_r.mapped_prefix() != 3) {
+        std::printf("[FAIL] Elastic VMM reserve-floor borrow failed (borrowed=%d exp=%lld kv=%lld)\n",
+                    borrowed_for_reserve, (long long)exp_r.mapped_prefix(), (long long)kv_r.mapped_prefix());
+        return false;
+    }
+    std::printf("[%s] Elastic CUDA VMM (dev=%d, gran=%llu MiB): borrow, return & reserve-floor borrow OK\n",
                 pass ? "PASS/CHECK" : "FAIL", dev, (unsigned long long)(gran >> 20));
     return pass;
 }
@@ -2685,6 +2709,50 @@ static bool test_prefix_split_pos() {
     return ok;
 }
 
+static bool test_random_default_seed() {
+    std::vector<uint64_t> seeds(64);
+    for (uint64_t& s : seeds) s = nc_random_seed();
+    std::sort(seeds.begin(), seeds.end());
+    const size_t uniq = (size_t)(std::unique(seeds.begin(), seeds.end()) - seeds.begin());
+    bool ok = (uniq == seeds.size());
+    std::printf("[%s] Random default seed per serve/HTTP request (64 consecutive draws): unique=%zu/%zu\n",
+                ok ? "PASS/CHECK" : "FAIL", uniq, seeds.size());
+    return ok;
+}
+
+static bool test_ncx_tmax_clamp_11238() {
+    bool ok = true;
+    ok &= (ncx::clamp_prefill_tmax(512, 256) == 256);
+    ok &= (ncx::clamp_prefill_tmax(1024, 256) == 256);
+    ok &= (ncx::clamp_prefill_tmax(128, 256) == 128);
+    ok &= (ncx::clamp_prefill_tmax(0, 256) == 256);
+    ok &= (ncx::clamp_prefill_tmax(-1, 256) == 256);
+    const int lens[] = {19, 62, 256, 282, 371, 512, 720, 4096, 4099, 35022};
+    for (int n : lens) {
+        int o = 0;
+        const int pre_tail = (n >= 20) ? (n - 2) : -1;
+        while (o < n) {
+            const int T = ncx::next_serve_prefill_chunk(o, n, pre_tail, 512, 256, false, 0, 256);
+            ok &= (T >= 1 && T <= 256 && o + T <= n);
+            o += T;
+        }
+        ok &= (o == n);
+    }
+    {
+        int o = 0;
+        const int n = 4100;
+        while (o < n) {
+            const int T = ncx::next_serve_prefill_chunk(o, n, -1, 1024, 256, true, 1024, 256);
+            ok &= (T >= 1 && T <= 1024 && o + T <= n);
+            o += T;
+        }
+        ok &= (o == n);
+    }
+    std::printf("[%s] ncx clamped Tmax prefill chunking (#11238): %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -2723,6 +2791,8 @@ int main() {
     ok &= test_http_json_escape_utf8();
     ok &= test_peer_link_decision();
     ok &= test_prefix_split_pos();
+    ok &= test_random_default_seed();
+    ok &= test_ncx_tmax_clamp_11238();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

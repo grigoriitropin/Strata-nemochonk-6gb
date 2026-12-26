@@ -118,6 +118,13 @@ CLIENT_ENGINE_ERRORS = {
     "images_not_enabled": 400,
     "prompt_exceeds_ctx": 400,
 }
+SERVER_ENGINE_ERRORS = {
+    "context_memory": (503, "insufficient VRAM for KV context memory"),
+}
+FORGET_PROMPT_ENGINE_ERRORS = frozenset({
+    "prompt_exceeds_ctx",
+    "context_memory",
+})
 
 
 class RequestError(ValueError):
@@ -799,6 +806,12 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
     def _engine_exception_status(self, exc: EngineRequestError) -> tuple[int, str]:
         if exc.code in CLIENT_ENGINE_ERRORS:
             return CLIENT_ENGINE_ERRORS[exc.code], str(exc)
+        if exc.code in SERVER_ENGINE_ERRORS:
+            status, default_message = SERVER_ENGINE_ERRORS[exc.code]
+            detail = str(exc).strip()
+            if detail and detail != exc.code:
+                return status, f"{default_message}: {detail}"
+            return status, default_message
         return 502, f"engine request failed ({exc.code}): {exc}"
 
     def _handle_nonstream(
@@ -857,7 +870,7 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
             return
         except EngineRequestError as exc:
             raw_error = f"{type(exc).__name__}: {exc}"
-            if exc.code == "prompt_exceeds_ctx":
+            if exc.code in FORGET_PROMPT_ENGINE_ERRORS:
                 self.state.forget_prompt(prompt_ids)
             if cancel_event.is_set():
                 self.state.log(f"[http] request cancelled after engine error: {exc}")
@@ -1065,7 +1078,7 @@ class OpenAIHandler(http.server.BaseHTTPRequestHandler):
             sending = False
         except EngineRequestError as exc:
             raw_error = f"{type(exc).__name__}: {exc}"
-            if exc.code == "prompt_exceeds_ctx":
+            if exc.code in FORGET_PROMPT_ENGINE_ERRORS:
                 self.state.forget_prompt(prompt_ids)
             status, message = self._engine_exception_status(exc)
             error = {"message": message, "type": "invalid_request_error" if status == 400 else "server_error",

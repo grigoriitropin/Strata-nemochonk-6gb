@@ -227,7 +227,143 @@ static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, flo
     return use_top_p ? kept[0].id : best_id;
 }
 
+// Host sampler over GPU-filtered candidate pairs (preserves unlimited top_k and non-finite guards).
+static int ncx_sample_cands(ncx::LogitCand* cands, int cnt, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+    if (cnt <= 0 || !(temp > 0.f) || !std::isfinite(temp)) return -1;
+    if (top_k > 0) {
+        const int n = std::min(cnt, top_k);
+        if (cnt > n) {
+            std::partial_sort(cands, cands + n, cands + cnt, [](const ncx::LogitCand& a, const ncx::LogitCand& b) {
+                return a.val > b.val || (a.val == b.val && a.id < b.id);
+            });
+        } else {
+            std::sort(cands, cands + cnt, [](const ncx::LogitCand& a, const ncx::LogitCand& b) {
+                return a.val > b.val || (a.val == b.val && a.id < b.id);
+            });
+        }
+        const double mx = (double)cands[0].val;
+        if (!std::isfinite(mx)) return -1;
+        std::vector<double> p((size_t)n);
+        double sum = 0.0;
+        for (int i = 0; i < n; ++i) {
+            p[(size_t)i] = std::isfinite(cands[i].val) ? std::exp(((double)cands[i].val - mx) / (double)temp) : 0.0;
+            sum += p[(size_t)i];
+        }
+        if (!(sum > 0.0) || !std::isfinite(sum)) return -1;
+        for (double& v : p) v /= sum;
+        int keep = n;
+        if (min_p > 0.f) { for (int i = 0; i < n; ++i) if (p[(size_t)i] < (double)min_p * p[0]) { keep = i; break; } }
+        if (keep < 1) keep = 1;
+        if (top_p < 1.0f) { double c = 0.0; for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (c >= (double)top_p) { keep = i + 1; break; } } }
+        double tot = 0.0;
+        for (int i = 0; i < keep; ++i) tot += p[(size_t)i];
+        if (!(tot > 0.0) || !std::isfinite(tot)) return -1;
+        double r = std::uniform_real_distribution<double>(0.0, tot)(rng), c = 0.0;
+        for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (r <= c) return cands[i].id; }
+        return cands[0].id;
+    }
+
+    float mx = -std::numeric_limits<float>::infinity();
+    int best_id = cands[0].id;
+    for (int i = 0; i < cnt; ++i) {
+        if (std::isfinite(cands[i].val) && cands[i].val > mx) { mx = cands[i].val; best_id = cands[i].id; }
+    }
+    if (!std::isfinite(mx)) return -1;
+
+    struct Cand { int id; double w; };
+    std::vector<Cand> kept;
+    kept.reserve((size_t)cnt);
+    const bool use_min_p = min_p > 0.0f;
+    const bool use_top_p = top_p < 1.0f;
+    const double dtemp = (double)temp;
+    const double dmx = (double)mx;
+    const double min_w = use_min_p ? (double)min_p : 0.0;
+    double total_sum = 0.0;
+    for (int i = 0; i < cnt; ++i) {
+        const float v = cands[i].val;
+        if (!std::isfinite(v)) continue;
+        const double w = std::exp(((double)v - dmx) / dtemp);
+        if (use_top_p) total_sum += w;
+        if (!use_min_p || w >= min_w) kept.push_back({cands[i].id, w});
+    }
+    if (kept.empty()) return -1;
+    size_t keep = kept.size();
+    if (use_top_p) {
+        if (!(total_sum > 0.0) || !std::isfinite(total_sum)) return -1;
+        std::sort(kept.begin(), kept.end(), [](const Cand& a, const Cand& b) {
+            if (a.w != b.w) return a.w > b.w;
+            return a.id < b.id;
+        });
+        const double target = (double)top_p * total_sum;
+        double c = 0.0;
+        for (size_t i = 0; i < kept.size(); ++i) {
+            c += kept[i].w;
+            if (c >= target) { keep = i + 1; break; }
+        }
+    }
+    double tot = 0.0;
+    for (size_t i = 0; i < keep; ++i) tot += kept[i].w;
+    if (!(tot > 0.0) || !std::isfinite(tot)) return -1;
+    double r = std::uniform_real_distribution<double>(0.0, tot)(rng), c = 0.0;
+    for (size_t i = 0; i < keep; ++i) { c += kept[i].w; if (r <= c) return kept[i].id; }
+    return use_top_p ? kept[0].id : best_id;
+}
+
+// GPU-side logit filter (#10659): runs atomics strictly in device VRAM (portable across CUDA & HIP) and
+// transfers only the surviving candidates instead of 1 MiB + 262k host scan. Falls back losslessly to host on overflow or non-finite logits.
+static int ncx_sample_gpu(Engine& e, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+    static const bool gpu_sample_on = !std::getenv("NCX_GPU_SAMPLE") || std::atoi(std::getenv("NCX_GPU_SAMPLE")) != 0;
+    static constexpr int MAX_CAND = 2048;
+    static int32_t* h_cnt = nullptr;
+    static int32_t* d_cnt = nullptr;
+    static ncx::LogitCand* h_cands = nullptr;
+    static ncx::LogitCand* d_cands = nullptr;
+    static uint32_t* d_hist = nullptr;
+    static float* d_cut = nullptr;
+    static bool init_ok = false, init_done = false;
+    if (gpu_sample_on && !init_done) {
+        init_done = true;
+        if (cudaMallocHost((void**)&h_cnt, 64) == cudaSuccess &&
+            cudaMalloc((void**)&d_cnt, sizeof(int32_t)) == cudaSuccess &&
+            cudaMallocHost((void**)&h_cands, (size_t)MAX_CAND * sizeof(ncx::LogitCand)) == cudaSuccess &&
+            cudaMalloc((void**)&d_cands, (size_t)MAX_CAND * sizeof(ncx::LogitCand)) == cudaSuccess &&
+            cudaMalloc((void**)&d_hist, 256u * sizeof(uint32_t)) == cudaSuccess &&
+            cudaMalloc((void**)&d_cut, sizeof(float)) == cudaSuccess) {
+            init_ok = true;
+        } else {
+            (void)cudaGetLastError();
+            if (h_cnt) { (void)cudaFreeHost(h_cnt); h_cnt = nullptr; }
+            if (d_cnt) { (void)cudaFree(d_cnt); d_cnt = nullptr; }
+            if (h_cands) { (void)cudaFreeHost(h_cands); h_cands = nullptr; }
+            if (d_cands) { (void)cudaFree(d_cands); d_cands = nullptr; }
+            if (d_hist) { (void)cudaFree(d_hist); d_hist = nullptr; }
+            if (d_cut) { (void)cudaFree(d_cut); d_cut = nullptr; }
+        }
+    }
+    if (gpu_sample_on && init_ok && temp > 0.f && std::isfinite(temp)) {
+        nc_argmax_f32(e.d_logits, VOCAB, e.d_amax_id, e.d_amax_val, e.st);
+        const float minp_off = (min_p > 0.f) ? (temp * std::log(min_p) - 1e-4f) : -1e30f;
+        const float offset = (top_p >= 1.0f && min_p > 0.f)
+            ? minp_off
+            : (min_p > 0.f ? std::min(minp_off, -16.0f * temp) : -16.0f * temp);
+        CK(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), e.st));
+        ncx::launch_filter_logits(e.d_logits, VOCAB, e.d_amax_val, offset, d_cnt, d_cands, MAX_CAND, e.st,
+                                  top_k, d_hist, d_cut);
+        CK(cudaMemcpyAsync(h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, e.st));
+        CK(cudaStreamSynchronize(e.st));
+        const int cnt = (int)*h_cnt;
+        if (cnt > 0 && cnt <= MAX_CAND) {
+            CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)cnt * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
+            CK(cudaStreamSynchronize(e.st));
+            return ncx_sample_cands(h_cands, cnt, temp, top_p, min_p, top_k, rng);
+        }
+    }
+    CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+    return ncx_sample(row, temp, top_p, min_p, top_k, rng);
+}
+
 static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
+    tmax = ncx::clamp_prefill_tmax(tmax, e.Tmax);
     const bool prefix_cache = opt.prefix_cache;
     const int max_ckpts = std::max(1, opt.max_ckpts);
     const int ckpt_every = std::max(0, opt.ckpt_every);
@@ -550,8 +686,8 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
 
     // Restore the parked conversation's checkpoint `chosen` (prefix R of its live state L) into the engine.
     // `take`: the match is the complete live state, so the parked entry is consumed; otherwise it stays parked and the
-    // prefix's checkpoint is copied out (a borrowed branch).
-    auto restore_parked = [&](std::list<NcxParked>::iterator it, const NcxCkpt& chosen, bool take) {
+    // prefix's checkpoint is copied out (a borrowed branch). Returns false if elastic KV cannot grow for R tokens (P08).
+    auto restore_parked = [&](std::list<NcxParked>::iterator it, const NcxCkpt& chosen, bool take) -> bool {
         const size_t L = it->toks.size();
         const size_t R = chosen.toks.size();
         const size_t nd = dsa_layers.size();
@@ -559,6 +695,11 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
         const size_t ik_L = L * park_idx_row;
         sync_device();
         e.reset();
+        if (e.kv_elastic && !e.ensure_elastic_kv_for((int)R)) {
+            std::fprintf(stderr, "[ncx] conversation park: elastic KV out of memory restoring %zu tokens\n", R);
+            return false;
+        }
+        e.kv_ensure((int)R);
         for (size_t j = 0; j < nd; ++j) {
             Dsa& d = *dsa_layers[j];
             const uint8_t* src = it->kv.data() + j * 2 * kv_L;
@@ -591,6 +732,7 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
                                          (double)nd * (double)park_idx_row) / 1048576.0;
         std::fprintf(stderr, "[ncx] conversation park: restored %zu tokens (%.1f MiB, %s)\n",
                      R, mib, take ? "taken" : "borrowed");
+        return true;
     };
 
     auto find_active_ck = [&](const std::vector<int>& prompt) -> NcxCkpt* {
@@ -647,7 +789,8 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
         max_new = std::max(0, std::atoi(mn.c_str()));
         float temp = 0.f, top_p = 1.f, min_p = 0.005f;
         int top_k = 0;
-        uint64_t seed = 42;
+        uint64_t seed = 0;
+        bool has_seed = false;
         bool prefill_only = false;
         bool has_img = false;
         std::string tok, csv;
@@ -659,7 +802,11 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
             else if (k == "top_p") top_p = (float)std::atof(v.c_str());
             else if (k == "min_p") min_p = (float)std::atof(v.c_str());
             else if (k == "top_k") top_k = std::atoi(v.c_str());
-            else if (k == "seed") seed = (uint64_t)std::strtoull(v.c_str(), nullptr, 10);
+            else if (k == "seed" && !v.empty()) {
+                char* endp = nullptr;
+                const unsigned long long uv = std::strtoull(v.c_str(), &endp, 10);
+                if (endp != v.c_str() && *endp == '\0') { seed = (uint64_t)uv; has_seed = true; }
+            }
             else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
             else if (k == "image") has_img = true;
         }
@@ -682,7 +829,7 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
         if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
         if (has_img) { std::printf("ERR images_not_enabled\n"); std::fflush(stdout); continue; }
         if ((int)ids.size() >= e.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
-        std::mt19937_64 rng(seed);
+        std::mt19937_64 rng(has_seed ? seed : strata::nemochonk::nc_random_seed());
         const uint64_t h0 = e.tier.hits, m0 = e.tier.misses, c0 = e.tier.cpu_expert_calls;
 
         // ---- choose the resume source: live state, an active checkpoint, or a parked conversation ----
@@ -723,7 +870,12 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
                 NcxParkHit hit = find_parked(ids);
                 if (hit.len > 0) {
                     const bool take = hit.ck->toks.size() == hit.it->toks.size();
-                    restore_parked(hit.it, *hit.ck, take);
+                    if (!restore_parked(hit.it, *hit.ck, take)) {
+                        fresh_start();
+                        std::printf("ERR context_memory\n");
+                        std::fflush(stdout);
+                        continue;
+                    }
                     reused = hit.len;
                     std::printf("RESUME %d\n", reused);
                 } else {
@@ -732,7 +884,12 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
             } else if (pre == Src::Park) {
                 // park_active never evicts the protected entry; the match is still valid.
                 const bool take = ph.ck->toks.size() == ph.it->toks.size();
-                restore_parked(ph.it, *ph.ck, take);
+                if (!restore_parked(ph.it, *ph.ck, take)) {
+                    fresh_start();
+                    std::printf("ERR context_memory\n");
+                    std::fflush(stdout);
+                    continue;
+                }
                 reused = pre_len;
                 std::printf("RESUME %d\n", reused);
             } else {
@@ -756,6 +913,13 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
 
         // ---- prefill ----
         const int n = (int)ids.size();
+        // P08: check elastic KV capacity upfront and return ERR context_memory instead of exiting the engine process.
+        if (e.kv_elastic && !e.ensure_elastic_kv_for(n)) {
+            fresh_start();
+            std::printf("ERR context_memory\n");
+            std::fflush(stdout);
+            continue;
+        }
         live_prompt_len = n;
         const int split_pos = prefix_cache ? ncx_prefix_split_pos(ids.data(), n, reused) : -1;
         const int pre_tail = prefix_cache ? ncx_think_tail_pos(ids.data(), n, reused) : -1;
@@ -778,12 +942,13 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
             if (root_at > o && root_at < next_cut) next_cut = root_at;
             if (split_pos > o && split_pos < next_cut) next_cut = split_pos;
             if (pre_tail > o && pre_tail < next_cut) next_cut = pre_tail;
-            int T = std::min(ppc, n - o);
+            const int hard_cap = std::max(1, (e.pp_on || e.super_S) ? e.Tcap : e.Tmax);
+            int T = std::min(std::min(ppc, hard_cap), n - o);
             if (o + T > next_cut) T = next_cut - o;
             if (ppc > tmax && T <= 8 && o + T < n) {
                 // A decode-sized chunk in the middle of a borrowed prefill would release the row arena; never cross a
                 // checkpoint cut to avoid it. If no valid non-cut 9-token chunk fits, give the borrow back and continue at tmax.
-                if (next_cut >= o + 9 && ppc >= 9) {
+                if (next_cut >= o + 9 && ppc >= 9 && hard_cap >= 9) {
                     T = std::min(n - o, 9);
                 } else {
                     e.pp_end();
@@ -830,8 +995,7 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
                 const int id = e.argmax_row0(&valid);
                 return valid ? id : -1;
             }
-            CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
-            return ncx_sample(row, temp, top_p, min_p, top_k, rng);
+            return ncx_sample_gpu(e, row, temp, top_p, min_p, top_k, rng);
         };
         int next = pick();
         int gen_cnt = 0;
@@ -845,6 +1009,7 @@ static int run_serve_ncx(Engine& e, int tmax, const NcxServeOpts& opt) {
             ++gen_cnt;
             if (next == kNcxTokEos) { finish = "stop"; break; }
             if (gen_cnt >= max_new || e.pos + 1 >= e.max_ctx) { finish = "length"; break; }
+            if (e.kv_elastic && !e.ensure_elastic_kv_for(e.pos + 1)) { finish = "length"; break; }
             const int wp = e.pos;
             e.forward(&next, 1);
             kv_write(wp, &next, 1);

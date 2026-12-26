@@ -1836,11 +1836,26 @@ class HttpServerTests(unittest.TestCase):
         harness, _tok = self.make_harness([], env={"FAKE_ERR": "prompt_exceeds_ctx"})
         status, body = harness.chat({"messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["type"], "invalid_request_error")
         self.assertEqual(body["error"]["code"], "prompt_exceeds_ctx")
+        harness.close()
+        harness, _tok = self.make_harness([], env={"FAKE_ERR": "context_memory"})
+        status, body = harness.chat({"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(status, 503)
+        self.assertEqual(body["error"]["type"], "server_error")
+        self.assertEqual(body["error"]["code"], "context_memory")
+        self.assertIn("VRAM", body["error"]["message"])
+        harness.close()
+        harness, _tok = self.make_harness([], env={"FAKE_ERR": "nonfinite_logits"})
+        status, body = harness.chat({"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(status, 502)
+        self.assertEqual(body["error"]["type"], "server_error")
+        self.assertEqual(body["error"]["code"], "nonfinite_logits")
         harness.close()
         harness, _tok = self.make_harness([], env={"FAKE_ERR": "boom"})
         status, body = harness.chat({"messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(status, 502)
+        self.assertEqual(body["error"]["type"], "server_error")
         self.assertEqual(body["error"]["code"], "boom")
 
     def test_streaming_engine_error_emits_error_object(self) -> None:
@@ -1853,7 +1868,22 @@ class HttpServerTests(unittest.TestCase):
         self.assertTrue(done)
         errors = [e for e in events if "error" in e]
         self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["error"]["type"], "server_error")
+        self.assertEqual(errors[0]["error"]["code"], "boom")
         self.assertIn("boom", errors[0]["error"]["message"])
+        harness.close()
+        harness, _tok = self.make_harness([], env={"FAKE_ERR": "context_memory"})
+        status, events, done = harness.sse({
+            "stream": True,
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(done)
+        errors = [e for e in events if "error" in e]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["error"]["type"], "server_error")
+        self.assertEqual(errors[0]["error"]["code"], "context_memory")
+        self.assertIn("VRAM", errors[0]["error"]["message"])
 
 
 class EngineClientTests(unittest.TestCase):
